@@ -5,7 +5,7 @@
 import voltaic_diag::{Diagnostic, Severity, SourceMap, line_col, parse_map}
 import voltaic_driver::{RustcMessage, remap_file}
 
-import crate::program::script_place
+import crate::program::{script_length, script_place}
 
 -- The emitted Rust's file name in the session, as rustc's messages give it.
 pub const RUST_FILE : &str = "script.rs"
@@ -13,12 +13,38 @@ pub const RUST_FILE : &str = "script.rs"
 -- At most this many bad are shown; the first ones are the ones that matter.
 pub const MAX_ERRORS : usize = 8
 
--- `line L:C` in the script, or `prelude` for a place before it.
-place : &str -> (usize, usize) -> String
+-- The help for an error where the last line's value is shown.
+pub const UNSHOWN : &str = "this is the last line's value, which vscript shows: it needs to be text, a number, a list, an Option or JSON; emit what you want shown, or end with ()"
+
+-- `line L:C` in the script, or `prelude` for a place before it; and whether
+-- it is where the last line's value is shown.
+place : &str -> (usize, usize) -> (String, bool)
 place program span =
   (line, col) = line_col program span.0
-  | script_place line col is Some (l, c) = "line {l}:{c}"
-  | _                                    = "prelude".to_string ()
+  shows = ((program.lines ().nth (line.saturating_sub 1)).unwrap_or "").contains "vscript_prelude::finish"
+  | script_place line col (script_length program) is Some (l, c) = ("line {l}:{c}", shows)
+  | _                                                            = ("prelude".to_string (), false)
+
+-- The first name a message quotes in backticks.
+quoted : &str -> String
+quoted message = (((message.split '`').nth 1).unwrap_or "").to_string ()
+
+-- How to fix the errors a script's author makes most, by rustc's code and
+-- message: what to write instead.
+pub hint : &str -> &str -> &str -> Option String
+hint code message program =
+  name = quoted message
+  braced = "{{{name}}}"
+  | code == "E0382"                                                 = Some "a call takes its argument by value: pass `&{name}` (or `{name}.clone ()`) to use it again"
+  | code == "E0507"                                                 = Some "borrow it instead: `&{name}`, or `{name}.clone ()`"
+  | code == "E0425" && program.contains (&braced)                   = Some "`{braced}` in a string interpolates `{name}`; write `{{{braced}}}` for braces"
+  | code == "E0277" && message.contains "from an iterator over elements of type `&" = Some ("the items are borrowed: collect into `Vec &T`, or `.cloned ()` them before `.collect ()`".to_string ())
+  | code == "E0615"                                                 = Some ("a method call passed as an argument needs brackets: `f (x.m ())`; `f x.m ()` is two arguments".to_string ())
+  | code == "E0061"                                                 = Some ("arguments go after the name with spaces, `f a b`; `f (a, b)` passes one tuple".to_string ())
+  | code == "E0282" || code == "E0283"                              = Some ("give the type: `xs = e : Vec String`; a closure cannot type its parameter, so pass a function instead (`s.split (char::is_whitespace)`)".to_string ())
+  | code == "E0308" && message.contains "expected `&"               = Some ("borrow the value: `&x`".to_string ())
+  | code == "E0308" && message.contains "expected `String`, found `&" = Some ("make it a String: `x.to_string ()`".to_string ())
+  | _                                                               = None
 
 -- One diagnostic as one line, with its help after it when it has one.
 pub shown : &str -> &Diagnostic -> String
@@ -26,9 +52,14 @@ shown program d =
   kind =
     | d.severity == Severity::Error = "error"
     | _                             = "warning"
-  head = "{place program (d.span.0, d.span.1)}: {kind}[{d.code.text ()}]: {d.message.trim ()}"
-  | d.help.as_ref () is Some help = "{head} (help: {help.trim ().replace '\n' " "})"
-  | _                   = head
+  (at, shows) = place program (d.span.0, d.span.1)
+  code = d.code.text ()
+  head = "{at}: {kind}[{code}]: {d.message.trim ()}"
+  help =
+    | shows = Some (UNSHOWN.to_string ())
+    | _     = (d.help.as_ref ().map (\h -> h.trim ().replace '\n' " ")).or (hint (&code) (&d.message) program)
+  | help is Some h = "{head} (help: {h})"
+  | _              = head
 
 -- The errors among `found`, at most MAX_ERRORS, and how many more there were.
 pub listed : &str -> &[Diagnostic] -> String
@@ -86,7 +117,7 @@ stopped stderr map_text mark =
   (at, why) = (rest.split_once ' ').unwrap_or ((&rest, ""))
   row = ((at.split_once ':').and_then (\p -> (p.0.parse () : Result usize std::num::ParseIntError).ok ())).unwrap_or 0
   where_ =
-    | (map.origin row).and_then (\o -> script_place o.src_line o.src_col) is Some (l, _) = "line {l}"
+    | (map.origin row).and_then (\o -> script_place o.src_line o.src_col usize::MAX) is Some (l, _) = "line {l}"
     | _                                                                              = "the prelude".to_string ()
   Some "stopped at {where_}: {why}"
 
@@ -127,3 +158,36 @@ test "cargo's words are kept when rustc said nothing about the script"
 test "a stop is put at its script line, or in the prelude"
   assert_eq! \-> stopped "nothing" "" "@" \-> None
   assert_eq! \-> stopped "x\n@3:9 vctx read: exit 2" "" "@" \-> Some ("stopped at the prelude: vctx read: exit 2".to_string ())
+
+test "an error where the last value is shown is on the last script line, and says why"
+  program = crate::program::program_of "x = 1\nx.iter ()"
+  at = (program.find "vscript_prelude::finish").unwrap_or_default ()
+  d = Diagnostic {
+    code = voltaic_diag::DiagnosticCode::Foreign ("E0277".to_string ()),
+    severity = Severity::Error,
+    message = "the trait bound `Iter: Render` is not satisfied".to_string (),
+    span = (at, at + 4),
+    related = Vec::new (),
+    notes = Vec::new (),
+    help = None,
+    path = "x".to_string (),
+    source = String::new (),
+  }
+  got = shown (&program) (&d)
+  assert! \-> got.starts_with "line 2:1: error[E0277]" \-> "{got}"
+  assert! \-> got.ends_with (&"(help: {UNSHOWN})") \-> "{got}"
+
+test "the common mistakes say how to fix them"
+  p = r#"  x = "{owner}""#
+  h = \code message -> hint code message p
+  assert_eq! \-> h "E0382" "borrow of moved value: `out`" \-> Some ("a call takes its argument by value: pass `&out` (or `out.clone ()`) to use it again".to_string ())
+  assert! \-> (h "E0507" "cannot move out of `h.path`").is_some ()
+  assert_eq! \-> h "E0425" "cannot find value `owner` in this scope" \-> Some ("`{{owner}}` in a string interpolates `owner`; write `{{{{owner}}}}` for braces".to_string ())
+  assert_eq! \-> h "E0425" "cannot find value `nope`" \-> None
+  assert! \-> (h "E0061" "this function takes 2 arguments but 1 argument was supplied").is_some ()
+  assert! \-> (h "E0282" "type annotations needed").is_some ()
+  assert! \-> (h "E0277" "cannot be built from an iterator over elements of type `&Hit`").is_some ()
+  assert! \-> (h "E0615" "attempted to take value of method `trim`").is_some ()
+  assert! \-> (h "E0308" "mismatched types: expected `&str`, found `String`").is_some ()
+  assert! \-> (h "E0308" "mismatched types: expected `String`, found `&str`").is_some ()
+  assert_eq! \-> h "E0308" "mismatched types" \-> None
