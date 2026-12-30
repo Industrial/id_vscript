@@ -20,6 +20,8 @@ import crate::cli::Source
 import crate::ports::{Build, Built, Call, Child, Emitted, Finished, Host, Launch, Machine}
 @cfg test
 import crate::prelude::wire::Reply
+@cfg test
+import id_vrun::perms::{Mode, Policy, open_policy}
 
 -- What a fake machine does: what the script prints and how it ends, the
 -- tools' replies by program, and the failures to stage.
@@ -36,6 +38,7 @@ pub data Plan
   pub no_prepare  bool
   pub input       String
   pub stdin       (Vec String)
+  pub policy      (Option Policy)
 
 -- What it was asked: every call, as one line each.
 @cfg test
@@ -127,6 +130,11 @@ instance Machine FakeMachine
       stderr = "script.rs:1:1: error[E0425]: cannot find value `x`".to_string (),
       binary = "{b.run}/script".to_string (),
     }
+
+  rules : &Self -> String -> Effect Policy Never
+  rules it project =
+    noted (&it.log) "rules {project}"
+    succeed ((it.plan.policy.clone ()).unwrap_or (open_policy Mode::Bypass))
 
   tool : &Self -> Call -> Effect Reply Never
   tool it c =

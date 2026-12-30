@@ -37,12 +37,21 @@ vscript reference                  # what the run tool's description tells the a
 - **Tools are brokered.** The script cannot reach the machine: each prelude call is a line on
   its stdout, which vscript decides (`src/broker.vlt`: vctx read tools, read-only git and gh,
   vrun after vctx's credential guard) and answers on its stdin.
+- **The session's Bash rules apply.** Before a call runs, its command line (`git log -n 3`,
+  `gh pr view 3`, the `run` command) is judged by Claude Code's `permissions` `Bash(...)`
+  rules from the user, project, local and managed settings and the permission mode, as
+  `vrun mcp` judges them (id_vrun's `perms`, the same code): a deny refuses it; an ask, or in
+  a prompting mode a command no rule allows, refuses it with "needs the user's approval…
+  run it with the Bash tool", since MCP cannot prompt. vctx calls meet the deny and ask
+  rules only. The rules are read once per script run (`CLAUDE_PROJECT_DIR`, else the
+  working directory, names the project).
 - **Sandbox.** The script's first act is to confine itself (`prelude/sandbox.vlt`): Landlock
   with read access to the system roots only (Nix store, /usr, /lib, /bin; no home, no /proc),
   writes only to its scratch directory, TCP refused, abstract sockets and signals scoped;
-  seccomp refuses `socket`. No environment, CPU limit 60 s. A machine without Landlock is
-  refused, not run open. Files in /etc that link into the Nix store are readable, as the
-  store is.
+  seccomp refuses `socket`, `execve` and `execveat`, so a script starts no program of its own
+  and every command goes through the broker and the rules above. No environment, CPU limit
+  60 s. A machine without Landlock is refused, not run open. Files in /etc that link into
+  the Nix store are readable, as the store is.
 - **Output** is capped at 8,000 bytes; the whole of it goes to a private file named in the
   last line.
 

@@ -155,6 +155,7 @@ ran_with plan args =
   s = Settings {
     dir = "/c/s".to_string (),
     spill = "/c/spill".to_string (),
+    project = "/p".to_string (),
     cwd = "/w".to_string (),
     cap = crate::runner::CAP,
     online = false,

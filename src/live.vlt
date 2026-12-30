@@ -17,6 +17,8 @@ import id_effect::{Effect, Layer, Never, fail, succeed, suspend, sync}
 
 import voltaic_diag::Diagnostic
 
+import id_vrun::perms::Policy
+
 import crate::app::{VERSION, program}
 import crate::cli::Source
 import crate::ports::{AppEnv, Build, Built, Call, Child, Emitted, Exit, Exiting, Finished, Host, Launch, Machine, Printer, Stderr, Stdout, env}
@@ -369,6 +371,9 @@ instance Machine LiveMachine
   tool : &Self -> Call -> Effect Reply Never
   tool it c = sync $ move \-> tooled c
 
+  rules : &Self -> String -> Effect Policy Never
+  rules it project = sync $ move \-> id_vrun::host::live_policy (&project)
+
   spawn : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
   spawn it l = suspend $ move \-> lifted (launched l)
 
@@ -406,6 +411,11 @@ timeout_of value =
   parsed = ((value.and_then (\v -> (v.trim ().parse () : Result u64 std::num::ParseIntError).ok ())).filter (\n -> *n > 0))
   parsed.unwrap_or TIMEOUT
 
+-- The project whose settings hold the Bash rules: CLAUDE_PROJECT_DIR, as
+-- Claude Code names it, else the working directory.
+pub project_of : Option String -> &str -> String
+project_of named cwd = (named.filter (\p -> !(p.is_empty ()))).unwrap_or (cwd.to_string ())
+
 pub settings : Settings
 settings =
   root = cache_root (env_of "VSCRIPT_CACHE") (env_of "XDG_CACHE_HOME") (env_of "HOME")
@@ -414,6 +424,7 @@ settings =
   Settings {
     dir = "{root}/{name}",
     spill = "{root}/spill",
+    project = project_of (env_of "CLAUDE_PROJECT_DIR") (&cwd),
     cwd,
     cap = CAP,
     online = false,
@@ -559,6 +570,17 @@ test "spills are private files; inputs are files, inline text or stdin"
   assert! \-> (inputted (Source::File ("/no/such.vlt".to_string ()))).is_err ()
   file = (LiveMachine.input (Source::File p)).block_on ().into_result ()
   assert! \-> file.is_ok ()
+
+test "the live rules are the project's settings files, and the project is Claude Code's"
+  dir = temp "rules"
+  (std::fs::create_dir_all (&"{dir}/.claude")).ok ()
+  (std::fs::write (&"{dir}/.claude/settings.local.json") "{{\"permissions\":{{\"deny\":[\"Bash(devenv *)\"]}}}}").ok ()
+  got = ((LiveMachine.rules (dir.clone ())).block_on ()).into_result ()
+  denied = got.map (\p -> p.deny.iter ().any (\r -> r.text == "Bash(devenv *)" && r.from.ends_with "settings.local.json"))
+  assert_eq! \-> denied \-> Ok true
+  assert_eq! \-> project_of (Some ("/p".to_string ())) "/w" \-> "/p"
+  assert_eq! \-> project_of (Some (String::new ())) "/w" \-> "/w"
+  assert_eq! \-> project_of None "/w" \-> "/w"
 
 test "the cache root, and the settings from the environment"
   assert_eq! \-> cache_root (Some ("/c".to_string ())) None None \-> "/c"

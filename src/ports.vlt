@@ -9,6 +9,8 @@ import id_effect::{Effect, HCons, HNil, Never, caps}
 
 import voltaic_diag::Diagnostic
 
+import id_vrun::perms::Policy
+
 import crate::cli::Source
 import crate::prelude::wire::Reply
 
@@ -73,13 +75,16 @@ pub class Child
   wait : &Self -> Effect Finished Never
 
 -- The machine: the session directory, the compiler and cargo, the tools a
--- script asks for, the script process, spill files and the input.
+-- script asks for, the script process, spill files and the input. `rules`
+-- are the session's Bash permission rules for a project directory, read once
+-- per script run.
 pub class Machine
   prepare   : &Self -> String -> Vec (String, String) -> Effect () String
   write     : &Self -> String -> String -> Effect () String
   transpile : &Self -> String -> Effect Emitted (Vec Diagnostic)
   scratch   : &Self -> String -> Effect String String
   build     : &Self -> Build -> Effect Built String
+  rules     : &Self -> String -> Effect Policy Never
   tool      : &Self -> Call -> Effect Reply Never
   spawn     : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
   clean     : &Self -> String -> Effect () Never
