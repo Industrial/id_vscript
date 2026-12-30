@@ -3,6 +3,8 @@
 -- read), read-only git and gh, and vrun for a shell command, which vctx's
 -- credential guard checks first, as it checks an agent's Bash.
 
+import id_vrun::perms::{Policy, refusal, stopped}
+
 import crate::prelude::wire::Request
 
 -- What a request becomes: a program to run with its arguments, a shell
@@ -60,6 +62,41 @@ gh_decision args joined =
     | _                                       = Decision::Run ("gh".to_string ()) (args.to_vec ())
   | _                            = Decision::Refuse "gh {joined} is not read-only"
 
+-- A word as a shell would read it back: bare when it is plain, else in
+-- single quotes.
+pub quoted : &str -> String
+quoted w =
+  plain = !(w.is_empty ()) && w.chars ().all (\c -> c.is_ascii_alphanumeric () || "_-./=:,@%+^".contains c)
+  inner = w.replace "'" "'\\''"
+  | plain = w.to_string ()
+  | _     = "'{inner}'"
+
+-- What a decision runs, as the command line Claude Code's Bash rules would
+-- judge; a refusal runs nothing.
+pub bash_text : &Decision -> Option String
+bash_text d =
+  | d is Decision::Run program args =
+    mut words = [quoted program].to_vec ()
+    words.extend (args.iter ().map (\a -> quoted a))
+    Some (words.join " ")
+  | d is Decision::Guard command    = Some command.clone ()
+  | _                               = None
+
+-- Why the session's Bash rules stop what a decision runs, or None to go
+-- ahead. vctx answers for the vctx tools, which are allowed as tools, so its
+-- calls meet the deny and ask rules only; git, gh and a shell command meet the
+-- whole decision (allow rules and the mode too), as vrun's `run` does. MCP
+-- cannot prompt, so an ask is a refusal too.
+pub forbidden : &Policy -> &Decision -> Option String
+forbidden policy d =
+  text = (bash_text d)?
+  verdict =
+    | matches!(d, Decision::Run(p, _) if p == "vctx") = stopped policy (&text)
+    | _                                              = id_vrun::perms::decide policy (&text)
+  why = (refusal (&verdict))?
+  said = why.replace "vrun cannot prompt" "vscript cannot prompt"
+  Some "refused by this session's Bash permission rules: {said}"
+
 -- The PreToolUse payload vctx's guard judges, for a shell command.
 pub guard_payload : &str -> String
 guard_payload command =
@@ -116,3 +153,93 @@ test "the guard's payload and verdict"
   deny = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no keys\"}}}}"
   assert_eq! \-> guard_verdict 0 (&deny) \-> Some ("no keys".to_string ())
   assert_eq! \-> guard_verdict 2 "" \-> Some ("the credential guard failed (exit 2)".to_string ())
+
+@cfg test
+import id_vrun::perms::{Mode, open_policy, policy_of}
+
+-- A session's rules, as one settings file holds them.
+@cfg test
+rules : &[&str] -> &[&str] -> &[&str] -> Mode -> Policy
+rules allow ask deny mode =
+  text = serde_json::json!({"permissions": {"allow": allow, "ask": ask, "deny": deny}}).to_string ()
+  policy_of (&[(.to_string "/p/.claude/settings.json", Ok text)]) (Some mode)
+
+-- Why a prelude call (a tool and its arguments) is stopped, or None.
+@cfg test
+judged : &Policy -> &str -> &[&str] -> Option String
+judged policy tool args = forbidden policy (&decide (&asked tool args))
+
+@cfg test
+stops : &Policy -> &str -> &[&str] -> bool
+stops policy tool args = (judged policy tool args).is_some ()
+
+test "a decision's command line, quoted as a shell reads it"
+  assert_eq! \-> bash_text (&decide (&asked "git" (&["log", "--oneline", "-n", "3"]))) \-> Some ("git log --oneline -n 3".to_string ())
+  assert_eq! \-> bash_text (&decide (&asked "gh" (&["search", "issues", "a b", "it's"]))) \-> Some ("gh search issues 'a b' 'it'\\''s'".to_string ())
+  assert_eq! \-> bash_text (&decide (&asked "vrun" (&["-c", "ls && pwd"]))) \-> Some ("ls && pwd".to_string ())
+  assert_eq! \-> bash_text (&Decision::Refuse ("no".to_string ())) \-> None
+  assert_eq! \-> quoted "" \-> "''".to_string ()
+
+test "a deny rule stops run, git and gh, in every mode"
+  deny = rules (&[]) (&[]) (&["Bash(devenv *)", "Bash(git log:*)", "Bash(gh issue view *)"]) Mode::Bypass
+  why = (judged (&deny) "vrun" (&["-c", "devenv up"])).unwrap_or_default ()
+  assert! \-> why.starts_with "refused by this session's Bash permission rules: denied by Bash(devenv *) in /p/.claude/settings.json" \-> "{why}"
+  assert! \-> stops (&deny) "git" (&["log", "--oneline", "-n", "5"])
+  assert! \-> stops (&deny) "gh" (&["issue", "view", "3", "--json", "number"])
+  assert! \-> !(stops (&deny) "git" (&["status", "--short", "--branch"]))
+  assert! \-> !(stops (&deny) "vrun" (&["-c", "ls"]))
+  dont = rules (&["Bash"]) (&[]) (&["Bash(devenv *)"]) Mode::DontAsk
+  assert! \-> stops (&dont) "vrun" (&["-c", "devenv shell"])
+
+test "a deny rule sees every part of a shell command, past wrappers and assignments"
+  deny = rules (&[]) (&[]) (&["Bash(devenv *)"]) Mode::Bypass
+  assert! \-> stops (&deny) "vrun" (&["-c", "ls && devenv up"])
+  assert! \-> stops (&deny) "vrun" (&["-c", "echo $(devenv info)"])
+  assert! \-> stops (&deny) "vrun" (&["-c", "FOO=1 devenv up"])
+  assert! \-> stops (&deny) "vrun" (&["-c", "timeout 5 nice devenv up"])
+  assert! \-> stops (&deny) "vrun" (&["-c", "(cd x; devenv up)"])
+  assert! \-> stops (&deny) "vrun" (&["-c", "devenv"])
+  assert! \-> !(stops (&deny) "vrun" (&["-c", "devenvy"]))
+
+test "the rule forms: bare Bash, Bash(*), exact, prefix and inner wildcards"
+  all = rules (&[]) (&[]) (&["Bash"]) Mode::Bypass
+  assert! \-> stops (&all) "git" (&["status"])
+  star = rules (&[]) (&[]) (&["Bash(*)"]) Mode::Bypass
+  assert! \-> stops (&star) "vrun" (&["-c", "true"])
+  exact = rules (&[]) (&[]) (&["Bash(git status)"]) Mode::Bypass
+  assert! \-> stops (&exact) "git" (&["status"])
+  assert! \-> !(stops (&exact) "git" (&["status", "--short"]))
+  inner = rules (&[]) (&[]) (&["Bash(gh pr * --json *)"]) Mode::Bypass
+  assert! \-> stops (&inner) "gh" (&["pr", "view", "3", "--json", "title"])
+  assert! \-> !(stops (&inner) "gh" (&["pr", "view", "3"]))
+  other = rules (&[]) (&[]) (&["Read(src/**)", "WebFetch"]) Mode::Bypass
+  assert! \-> !(stops (&other) "vrun" (&["-c", "ls"]))
+
+test "an ask rule refuses with the way out, in every mode; deny wins over ask"
+  ask = rules (&["Bash"]) (&["Bash(git show *)"]) (&[]) Mode::Bypass
+  why = (judged (&ask) "git" (&["show", "HEAD"])).unwrap_or_default ()
+  assert! \-> why.contains "`git show HEAD` needs the user's approval (Bash(git show *) in /p/.claude/settings.json asks). vscript cannot prompt: ask the user, or run it with the Bash tool, which prompts." \-> "{why}"
+  assert! \-> stops (&(rules (&[]) (&["Bash(git show *)"]) (&[]) Mode::AcceptEdits)) "git" (&["show", "HEAD"])
+  both = rules (&[]) (&["Bash(rm *)"]) (&["Bash(rm *)"]) Mode::Bypass
+  assert! \-> ((judged (&both) "vrun" (&["-c", "rm x"])).unwrap_or_default ()).contains "denied by"
+
+test "what no rule allows: the mode decides, as for the Bash tool"
+  plain = rules (&["Bash(gh issue view *)"]) (&[]) (&[]) Mode::Default
+  assert! \-> !(stops (&plain) "gh" (&["issue", "view", "3"]))
+  assert! \-> !(stops (&plain) "git" (&["log", "--oneline", "-n", "3"]))
+  asked_why = (judged (&plain) "gh" (&["pr", "list"])).unwrap_or_default ()
+  assert! \-> asked_why.contains "no allow rule matches it; mode default" \-> "{asked_why}"
+  dont = rules (&[]) (&[]) (&[]) Mode::DontAsk
+  assert! \-> ((judged (&dont) "vrun" (&["-c", "make"])).unwrap_or_default ()).contains "mode dontAsk"
+  assert! \-> !(stops (&(open_policy Mode::Bypass)) "vrun" (&["-c", "make"]))
+
+test "vctx calls meet deny and ask rules only; a refusal is not judged"
+  plain = rules (&[]) (&[]) (&[]) Mode::Default
+  assert! \-> !(stops (&plain) "vctx" (&["index"]))
+  deny = rules (&[]) (&[]) (&["Bash(vctx read *)"]) Mode::Bypass
+  assert! \-> stops (&deny) "vctx" (&["read", "src/a.rs"])
+  assert! \-> !(stops (&deny) "vctx" (&["hook", "x"]))
+
+test "a settings file that cannot be read refuses everything"
+  broken = policy_of (&[(.to_string "/p/s.json", Err (.to_string "denied"))]) (Some Mode::Bypass)
+  assert! \-> ((judged (&broken) "git" (&["status"])).unwrap_or_default ()).contains "could not be read"

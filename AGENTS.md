@@ -16,7 +16,7 @@ binary `vscript`) and a flake (package, overlay, checks). It is part of a set of
 | `src/forgive.vlt` | Pure: a script's usual slips, forgiven before it is compiled; each rewrite stays on its line |
 | `src/program.vlt` | Pure: the program a script becomes, the session's files and its name |
 | `src/diag.vlt` | Pure: Voltaic and rustc errors, and stops, at script lines |
-| `src/broker.vlt` | Pure: which requests a script may make |
+| `src/broker.vlt` | Pure: which requests a script may make, and whether the session's Bash rules (id_vrun's `perms`) let each run |
 | `src/mcp.vlt` | Pure: the MCP wire |
 | `src/ports.vlt` | The capabilities: every way the program touches the world |
 | `src/runner.vlt` | Compile, run and serve a script, over the capabilities |

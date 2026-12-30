@@ -10,20 +10,24 @@ import std::sync::{Arc, Mutex, PoisonError}
 
 import id_effect::{Effect, Never, Schedule, fail, succeed}
 
-import crate::broker::{Decision, decide, guard_payload, guard_verdict}
+import id_vrun::perms::Policy
+
+import crate::broker::{Decision, decide, forbidden, guard_payload, guard_verdict}
 import crate::diag::{listed, rustc_errors, stopped}
 import crate::ports::{Build, Built, Call, Child, Emitted, Finished, Host, Launch}
 import crate::prelude::api::PANIC_MARK
 import crate::prelude::wire::{Reply, Request, parse_request, refused, reply_line}
 import crate::program::{program_of, session_files}
 
--- Where a run happens: the session directory, where spills go, the directory
--- the tools run in, the output cap in bytes, whether cargo may go online,
--- and the script's wall-clock limit in seconds.
+-- Where a run happens: the session directory, where spills go, the project
+-- whose settings hold the Bash rules, the directory the tools run in, the
+-- output cap in bytes, whether cargo may go online, and the script's
+-- wall-clock limit in seconds.
 @derive Debug Clone PartialEq Eq
 pub data Settings
   pub dir    String
   pub spill  String
+  pub project String
   pub cwd    String
   pub cap    usize
   pub online bool
@@ -93,11 +97,17 @@ ending f map =
     | t.is_empty () = Some "vscript: the script exited {f.code}"
     | _             = Some "vscript: the script exited {f.code}: {t}"
 
--- One request answered: run what it decides, after the guard for a shell
--- command, or refuse it.
-pub answer : Host -> String -> Request -> Effect Reply Never
-answer host cwd r =
+-- One request answered: run what it decides, after the session's Bash rules
+-- (and the guard, for a shell command), or refuse it.
+pub answer : Host -> String -> Arc Policy -> Request -> Effect Reply Never
+answer host cwd policy r =
   d = decide (&r)
+  | forbidden (&policy) (&d) is Some why = succeed (refused why)
+  | _                                    = allowed host cwd d
+
+-- What a decision the rules let through does: run it, guard it, or refuse it.
+allowed : Host -> String -> Decision -> Effect Reply Never
+allowed host cwd d =
   | d is Decision::Run program args =
     host.inner.tool $ Call {
       program,
@@ -135,31 +145,32 @@ kept s = std::mem::take (&mut *s.out.lock ().unwrap_or_else PoisonError::into_in
 
 -- One line from the script: a request answered, or output kept. False at
 -- the end of its output.
-handled : Host -> String -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Option String -> Effect bool Never
-handled host cwd child shared got =
+handled : Host -> String -> Arc Policy -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Option String -> Effect bool Never
+handled host cwd policy child shared got =
   | got is Some line =
     | parse_request (&line) is Some r =
       c = child.clone ()
-      (answer host cwd r).flat_map (move \reply -> (c.send (reply_line (&reply))).map (\_ -> true))
+      (answer host cwd policy r).flat_map (move \reply -> (c.send (reply_line (&reply))).map (\_ -> true))
     | _                               =
       (shared.out.lock ().unwrap_or_else PoisonError::into_inner).push line
       succeed true
   | _                = succeed false
 
-step : Host -> String -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Effect bool Never
-step host cwd child shared =
+step : Host -> String -> Arc Policy -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Effect bool Never
+step host cwd policy child shared =
   c = child.clone ()
-  (child.next ()).flat_map (move \got -> handled host cwd c shared got)
+  (child.next ()).flat_map (move \got -> handled host cwd policy c shared got)
 
--- The script served until its output ends, then waited for.
-pub served : Host -> String -> Arc (dyn Child + Send + Sync) -> Effect (Vec String, Finished) Never
-served host cwd child =
+-- The script served until its output ends, then waited for; every request
+-- judged by `policy`.
+pub served : Host -> String -> Arc Policy -> Arc (dyn Child + Send + Sync) -> Effect (Vec String, Finished) Never
+served host cwd policy child =
   shared = Arc::new Shared {
     out = Mutex::new (Vec::new ()),
   }
   s = shared.clone ()
   c = child.clone ()
-  looped = Effect::repeat (move \-> step (host.clone ()) (cwd.clone ()) (child.clone ()) (shared.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+  looped = Effect::repeat (move \-> step (host.clone ()) (cwd.clone ()) (policy.clone ()) (child.clone ()) (shared.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
   looped.flat_map (move \_ -> (c.wait ()).map (move \f -> (kept (&s), f)))
 
 -- The compiled script: its binary, its run directory, the program and the
@@ -212,9 +223,15 @@ checked built run program map =
   }
   | _        = fail (does_not_compile (rustc_errors (&built.stderr) (&map) (&program)))
 
--- The script started, served, and its run directory removed.
+-- The session's Bash rules read (once for the whole run), then the script
+-- started, served, and its run directory removed.
 executed : Host -> Settings -> Compiled -> Effect Outcome String
 executed host s c =
+  h = host.clone ()
+  ((host.inner.rules (s.project.clone ())).widen ()).flat_map (move \policy -> started h s c (Arc::new policy))
+
+started : Host -> Settings -> Compiled -> Arc Policy -> Effect Outcome String
+started host s c policy =
   launch = Launch {
     binary = c.binary.clone (),
     run = c.run.clone (),
@@ -222,7 +239,7 @@ executed host s c =
   }
   h = host.clone ()
   cwd = s.cwd.clone ()
-  (host.inner.spawn launch).flat_map (move \child -> ((served (h.clone ()) cwd child).widen ()).flat_map (move \done -> reported h s c done))
+  (host.inner.spawn launch).flat_map (move \child -> ((served (h.clone ()) cwd policy child).widen ()).flat_map (move \done -> reported h s c done))
 
 reported : Host -> Settings -> Compiled -> (Vec String, Finished) -> Effect Outcome String
 reported host s c done =
@@ -274,6 +291,7 @@ settings : Settings
 settings = Settings {
   dir = "/c/s".to_string (),
   spill = "/c/spill".to_string (),
+  project = "/p".to_string (),
   cwd = "/w".to_string (),
   cap = CAP,
   online = false,
@@ -438,3 +456,32 @@ test "a script stopped at its wall-clock limit keeps what it printed"
   assert! \-> o.failed
   assert! \-> o.text.starts_with "one\ntwo\nvscript: the script was stopped after its wall-clock limit" \-> "{o.text}"
   assert! \-> log.contains (&"spawn /c/s/runs/1/script 30s".to_string ()) \-> "{log:?}"
+
+@cfg test
+import id_vrun::perms::{Mode, policy_of}
+
+@cfg test
+denying : &[&str] -> &[&str] -> Policy
+denying ask deny =
+  text = serde_json::json!({"permissions": {"ask": ask, "deny": deny}}).to_string ()
+  policy_of (&[(.to_string "/p/.claude/settings.json", Ok text)]) (Some Mode::Bypass)
+
+test "the session's Bash rules are read once a run and judge every request before it runs"
+  shell = crate::prelude::wire::request_line (&crate::prelude::wire::request "vrun" (&["-c", "devenv up"]))
+  log1 = crate::prelude::wire::request_line (&crate::prelude::wire::request "git" (&["log", "--oneline", "-n", "3"]))
+  status = crate::prelude::wire::request_line (&crate::prelude::wire::request "git" (&["status"]))
+  plan = Plan {
+    lines = [shell, log1, status].to_vec (),
+    replies = [("vctx".to_string (), reply 0 ""), ("git".to_string (), reply 0 "## main")].to_vec (),
+    policy = Some (denying (&["Bash(git log *)"]) (&["Bash(devenv *)"])),
+    ...Plan::default ()
+  }
+  (_o, log) = ran plan "x"
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "rules ")).count () \-> 1
+  assert! \-> log.contains (&"rules /p".to_string ()) \-> "{log:?}"
+  -- Denied before the guard is even asked; the ask is refused, not run.
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "tool vctx" || l.starts_with "tool vrun")) \-> "{log:?}"
+  assert! \-> !(log.contains (&"tool git log --oneline -n 3".to_string ())) \-> "{log:?}"
+  assert! \-> log.contains (&"tool git status".to_string ()) \-> "{log:?}"
+  assert! \-> log.iter ().any (\l -> l.starts_with "send {{\"code\":-1" && l.contains "denied by Bash(devenv *)") \-> "{log:?}"
+  assert! \-> log.iter ().any (\l -> l.contains "needs the user's approval" && l.contains "run it with the Bash tool") \-> "{log:?}"
