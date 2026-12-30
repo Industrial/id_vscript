@@ -42,7 +42,8 @@ vscript reference                  # what the run tool's description tells the a
   rules from the user, project, local and managed settings and the permission mode, as
   `vrun mcp` judges them (id_vrun's `perms`, the same code): a deny refuses it; an ask, or in
   a prompting mode a command no rule allows, refuses it with "needs the user's approval…
-  run it with the Bash tool", since MCP cannot prompt. vctx calls meet the deny and ask
+  run it with vrun's `run`", since vscript prompts nobody (a deny rule on the whole Bash tool,
+  how vrun takes Bash over, stops nothing). vctx calls meet the deny and ask
   rules only. The rules are read once per script run (`CLAUDE_PROJECT_DIR`, else the
   working directory, names the project).
 - **Sandbox.** The script's first act is to confine itself (`prelude/sandbox.vlt`): Landlock

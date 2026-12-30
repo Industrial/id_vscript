@@ -372,7 +372,7 @@ instance Machine LiveMachine
   tool it c = sync $ move \-> tooled c
 
   rules : &Self -> String -> Effect Policy Never
-  rules it project = sync $ move \-> id_vrun::host::live_policy (&project)
+  rules it project = sync $ move \-> id_vrun::host::live_policy (&project) None
 
   spawn : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
   spawn it l = suspend $ move \-> lifted (launched l)

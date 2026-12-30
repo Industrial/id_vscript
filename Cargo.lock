@@ -391,9 +391,9 @@ dependencies = [
 
 [[package]]
 name = "id_vrun"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e80630f889d66afd738d91012a9c4cadf9635fe8914b0ab9b937b58de97a0b5"
+checksum = "80a305f4689188c840e7c53c3af27e394c0b4f3767846d46aa6912bd7c6cfaa4"
 dependencies = [
  "id_effect",
  "libc",
