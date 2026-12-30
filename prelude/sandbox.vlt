@@ -6,7 +6,10 @@
 --   /etc; the scratch directory is the one place it may write. TCP bind and
 --   connect are refused (ABI 4), and so are abstract unix sockets and signals
 --   to processes outside the sandbox (ABI 6).
--- - seccomp: `socket` fails with EACCES, so no UDP, raw or unix socket either.
+-- - seccomp: `socket` fails with EACCES, so no UDP, raw or unix socket either;
+--   `execve` and `execveat` fail with EACCES too, so a script starts no
+--   program of its own: every command goes through vscript, which judges it
+--   by the session's Bash rules (`src/broker.vlt`).
 -- - no_new_privs, which both of them need.
 --
 -- The script reads files and runs tools only by asking vscript over its
@@ -193,18 +196,22 @@ rust
     libc::sock_filter { code, jt, jf, k }
   }
 
-  /// seccomp: `socket` (and every x32 call) fails with EACCES; a foreign
-  /// architecture is killed.
+  /// seccomp: `socket`, `execve`, `execveat` (and every x32 call) fail with
+  /// EACCES; a foreign architecture is killed.
   pub fn deny_sockets() -> Result<(), String> {
     let socket = u32::try_from(libc::SYS_socket).unwrap_or(u32::MAX);
+    let execve = u32::try_from(libc::SYS_execve).unwrap_or(u32::MAX);
+    let execveat = u32::try_from(libc::SYS_execveat).unwrap_or(u32::MAX);
     let eacces = u32::try_from(libc::EACCES).unwrap_or(13);
     let mut filter = [
       op(BPF_LD_W_ABS, 0, 0, 4),
       op(BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH),
       op(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
       op(BPF_LD_W_ABS, 0, 0, 0),
-      op(BPF_JMP_JGE_K, 1, 0, X32_BIT),
-      op(BPF_JMP_JEQ_K, 0, 1, socket),
+      op(BPF_JMP_JGE_K, 3, 0, X32_BIT),
+      op(BPF_JMP_JEQ_K, 2, 0, socket),
+      op(BPF_JMP_JEQ_K, 1, 0, execve),
+      op(BPF_JMP_JEQ_K, 0, 1, execveat),
       op(BPF_RET_K, 0, 0, RET_ERRNO | eacces),
       op(BPF_RET_K, 0, 0, RET_ALLOW),
     ];
@@ -228,15 +235,32 @@ scratch_of tag =
   (std::fs::write (dir.join "secret.txt") "s3cret").ok ()
   dir
 
--- What a confined thread could do, as (confined, secret read, home read,
--- scratch write, tcp, udp).
+-- A program under the system roots to start: `true` from PATH, else /bin/sh.
 @cfg test
-probe : std::path::PathBuf -> (bool, bool, bool, bool, bool, bool)
+runnable : String
+runnable =
+  path = (std::env::var "PATH").unwrap_or_default ()
+  found = ((path.split ':').map (\d -> "{d}/true")).find (\p -> SYSTEM_ROOTS.iter ().any (\r -> p.starts_with (*r)) && (std::path::Path::new p).exists ())
+  found.unwrap_or ("/bin/sh".to_string ())
+
+-- Whether `program` starts and ends well.
+@cfg test
+started : &str -> bool
+started program =
+  mut cmd = std::process::Command::new program
+  cmd.stdin (std::process::Stdio::null ())
+  (cmd.status ()).is_ok_and (\s -> s.success ())
+
+-- What a confined thread could do, as (confined, secret read, home read,
+-- scratch write, tcp, udp, a program started).
+@cfg test
+probe : std::path::PathBuf -> (bool, bool, bool, bool, bool, bool, bool)
 probe dir =
   home = (std::env::var "HOME").unwrap_or ("/root".to_string ())
   keys = "{home}/.ssh/id_ed25519"
   secret = dir.join "secret.txt"
   scratch = (dir.join "scratch").to_string_lossy ().into_owned ()
+  program = runnable ()
   done = std::thread::spawn $ move \->
     c = (confine (&scratch)).is_ok ()
     s = (std::fs::read (&secret)).is_ok ()
@@ -244,16 +268,19 @@ probe dir =
     w = (std::fs::write ("{scratch}/out.txt") "x").is_ok ()
     t = (std::net::TcpListener::bind "127.0.0.1:0").is_ok ()
     u = (std::net::UdpSocket::bind "127.0.0.1:0").is_ok ()
-    (c, s, h, w, t, u)
-  done.join ().unwrap_or ((false, true, true, false, true, true))
+    x = started (&program)
+    (c, s, h, w, t, u, x)
+  done.join ().unwrap_or ((false, true, true, false, true, true, true))
 
-test "a confined thread reads no secret and no key, writes only to scratch, opens no socket"
+test "a confined thread reads no secret and no key, writes only to scratch, opens no socket, starts no program"
   dir = scratch_of "probe"
   outside = (std::fs::read (dir.join "secret.txt")).is_ok ()
+  free = started (&runnable ())
   got = probe dir
-  assert_eq! \-> got \-> (true, false, false, true, false, false)
-  -- Unconfined, the same file reads: the sandbox did it.
+  assert_eq! \-> got \-> (true, false, false, true, false, false, false)
+  -- Unconfined, the same file reads and the same program starts: the sandbox did it.
   assert! \-> outside
+  assert! \-> free
 
 test "the roots are the system ones that exist"
   roots = present_roots ()
