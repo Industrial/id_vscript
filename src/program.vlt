@@ -4,7 +4,8 @@
 -- writes it, indented, with its last top-level expression bound to the value
 -- shown last (statements stay statements, so the map places each). The first
 -- lines are fixed, so a place in the program is a place in
--- the script `HEADER` lines up and `INDENT` columns left.
+-- the script `HEADER` lines up and `INDENT` columns left. The script is
+-- forgiven its usual slips first (`forgive.vlt`), each on its own line.
 
 -- The prelude as Voltaic made it, and the session's manifests: written into
 -- the session directory, never read from the source tree at run time.
@@ -68,7 +69,8 @@ is_statement line =
 pub program_of : &str -> String
 program_of script =
   mut out = "import vscript_prelude::*\n\nmain : ()\nmain =\n  vscript_prelude::begin ()\n".to_string ()
-  lines = (script.trim_end ()).lines ().collect () : Vec &str
+  forgiven = crate::forgive::forgiven (script.trim_end ())
+  lines = forgiven.lines ().collect () : Vec &str
   last = lines.iter ().rposition (\l -> !l.trim ().is_empty ())
   valued = last.filter (\n -> !lines[*n].starts_with ' ' && !is_statement lines[*n])
   mut it = lines.iter ().enumerate ()
@@ -144,6 +146,7 @@ test "a place in the program is a place in the script, or none"
   assert_eq! \-> script_length (&program_of "a\nb") \-> 2
   assert_eq! \-> script_length (&program_of "a = 1\nb = 2\nc = 3") \-> 3
   assert_eq! \-> script_length (&program_of "") \-> 0
+  assert! \-> (program_of "x = search(\"a\", \"b\")").contains "search (\"a\") (\"b\")"
   assert_eq! \-> script_place (HEADER + 1) 1 3 \-> Some (1, 1)
 
 test "the session's files, and a name that changes with them"
