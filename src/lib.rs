@@ -6,6 +6,7 @@
 //!   which writes it into the warm session): the functions, the link to vscript,
 //!   the sandbox.
 //! - `src/cli.vlt`: the command line (pure).
+//! - `src/forgive.vlt`: a script's usual slips, forgiven before it is compiled (pure).
 //! - `src/program.vlt`: the session's files and the program a script becomes (pure).
 //! - `src/diag.vlt`: errors at script lines (pure).
 //! - `src/broker.vlt`: which requests a script may make (pure).
@@ -56,5 +57,5 @@ pub mod prelude {
 }
 
 voltaic!(
-    cli, program, diag, broker, ports, runner, mcp, fake, app, live
+    cli, forgive, program, diag, broker, ports, runner, mcp, fake, app, live
 );

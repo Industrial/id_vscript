@@ -1,6 +1,6 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vscript run FILE | -     run a Voltaic script (- reads it from stdin)\n       vscript -e 'SCRIPT'       run the script given inline\n       vscript warm              build the prelude once, so the first script is fast\n       vscript mcp               the MCP server on stdio (tool `run`)\n       vscript reference         the prelude's functions, as the MCP tool describes them\n       vscript --version | --help\n\n  VSCRIPT_CACHE sets the warm session's directory (default $XDG_CACHE_HOME/vscript)."
+pub const USAGE : &str = "usage: vscript run FILE | -     run a Voltaic script (- reads it from stdin)\n       vscript -e 'SCRIPT'       run the script given inline\n       vscript warm              build the prelude once, so the first script is fast\n       vscript mcp               the MCP server on stdio (tool `run`)\n       vscript reference         the prelude's functions, as the MCP tool describes them\n       vscript --version | --help\n\n  VSCRIPT_CACHE sets the warm session's directory (default $XDG_CACHE_HOME/vscript).\n  VSCRIPT_TIMEOUT sets a script's wall-clock limit in seconds (default 30)."
 
 -- Where the script comes from.
 @derive Debug Clone PartialEq Eq

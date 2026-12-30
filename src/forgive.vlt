@@ -1,0 +1,942 @@
+-- The usual slips of a script's author, forgiven before it is compiled
+-- (pure). Each rewrite stays on its line, so a line of the script is still
+-- the same line of the program and errors still point at script lines.
+--
+-- In code: `f(a, b)` is `f (a) (b)`; a closure argument gets its brackets
+-- (`.map \x -> e` is `.map (\x -> e)`); `= []` is `= Vec::new ()`; a word
+-- Voltaic reserves (`with`, `type`, …) that the script binds is renamed; and
+-- `x = e` on a `mut x` in a deeper block is `x := e`.
+-- In strings: an escape Voltaic does not know (`\b`, `\s`, `\(`) is a
+-- backslash, as a regex wants; `\"` inside `{…}` is `"`; and the braces of a
+-- JSON object (`{\"k\": 1}`) and of `{}` are literal.
+
+import std::collections::HashSet
+
+-- Words Voltaic reserves that a script may well bind as names.
+pub const RESERVED : [&str; 22] = ["with", "data", "type", "test", "errors", "class", "module", "do", "or", "where", "given", "union", "static", "const", "impl", "instance", "newtype", "deriving", "extern", "is", "as", "import"]
+
+-- Escapes Voltaic knows after a backslash in a string.
+const ESCAPES : &str = "nrt0\\\"'#xu"
+
+pub is_word : char -> bool
+is_word c = c.is_alphanumeric () || c == '_'
+
+-- The name a line binds (`x = e` or `mut x = e`), and whether it is `mut`.
+pub bound_name : &str -> Option (String, bool)
+bound_name line =
+  t = line.trim_start ()
+  fresh = t.starts_with "mut "
+  rest =
+    | fresh = t[4..t.len ()].trim_start ()
+    | _     = t
+  end = ((rest.char_indices ().find (\p -> !is_word p.1)).map (\p -> p.0)).unwrap_or (rest.len ())
+  name = &rest[0..end]
+  after = rest[end..rest.len ()].trim_start ()
+  starts = (name.chars ().next ()).is_some_and (\c -> c.is_alphabetic () || c == '_')
+  | starts && after.starts_with '=' && !after.starts_with "==" = Some (name.to_string (), fresh)
+  | _                                                          = None
+
+-- The reserved words the script binds.
+pub reserved_bound : &[&str] -> HashSet String
+reserved_bound lines = ((lines.iter ().filter_map (\l -> (bound_name l).map (\b -> b.0))).filter (\n -> RESERVED.contains (&n.as_str ()))).collect ()
+
+-- `x = e` as `x := e`: the first `=` after the name.
+assigned : &str -> &str -> String
+assigned line name =
+  at = (line.find name).unwrap_or 0 + name.len ()
+  eq = (line[at..line.len ()].find '=').map_or at (\e -> at + e)
+  "{&line[0..eq]}:{&line[eq..line.len ()]}"
+
+-- Lines where a `mut` name declared in a shallower block is bound again: an
+-- assignment the author meant, not a new name that the block would forget.
+pub reassigned : &[&str] -> Vec String
+reassigned lines =
+  mut muts = Vec::new () : Vec (String, usize)
+  mut out = Vec::new () : Vec String
+  mut it = lines.iter ()
+  loop
+    Some line = it.next () else break
+    indent = line.len () - line.trim_start ().len ()
+    b = bound_name line
+    name = (b.as_ref ().map (\p -> p.0.clone ())).unwrap_or_default ()
+    fresh = b.as_ref ().is_some_and (\p -> p.1)
+    deeper = !name.is_empty () && !fresh && muts.iter ().any (\m -> m.0 == name && m.1 < indent)
+    | deeper = out.push (assigned line (&name))
+    | _      = out.push (line.to_string ())
+
+    | fresh = muts.push ((name, indent))
+
+  out
+
+-- gh's own placeholders, which `gh api` fills in from the repository.
+pub const PLACEHOLDERS : [&str; 3] = ["owner", "repo", "branch"]
+
+-- How often `w` occurs in `text` as a whole word.
+word_count : &str -> &str -> usize
+word_count text w =
+  bytes = text.as_bytes ()
+  ((text.match_indices w).filter (\m -> (m.0 == 0 || !is_word (char::from bytes[m.0 - 1])) && (m.0 + w.len () >= bytes.len () || !is_word (char::from bytes[m.0 + w.len ()])))).count ()
+
+-- The script's code without its string literals.
+pub unquoted : &str -> String
+unquoted script =
+  cs = script.chars ().collect () : Vec char
+  mut out = String::new ()
+  mut i = 0
+  loop
+    | i >= cs.len () =
+      break
+    | cs[i] == '"' =
+      i := string_end (&cs) i
+    | _ =
+      out.push cs[i]
+      i += 1
+  out
+
+-- The gh placeholders the script writes in braces and never names in its
+-- code: `{owner}` there is meant for gh, not an interpolation.
+pub placeholders : &str -> HashSet String
+placeholders script =
+  code = unquoted script
+  braced = \p -> "{{{p}}}"
+  meant = \p -> script.contains (&(braced p)) && word_count (&code) p == 0
+  ((PLACEHOLDERS.iter ().filter (\p -> meant p)).map (\p -> braced p)).collect ()
+
+-- What the rewrites in code need to know of the whole script: the reserved
+-- words it binds, the gh placeholders it means for gh (as `{owner}`), and
+-- every name it binds.
+pub data Names
+  renamed (HashSet String)
+  braced  (HashSet String)
+  bound   (HashSet String)
+
+-- `x = (…).collect ()` with no type: a Vec, which is what the author meant.
+pub typed_collect : String -> String
+typed_collect line =
+  value = ((line.split_once '=').map (\p -> p.1)).unwrap_or ""
+  | (bound_name (&line)).is_some () && line.trim_end ().ends_with ".collect ()" && !value.contains " : " = "{line.trim_end ()} : Vec _"
+  | _                                                                                                    = line
+
+-- `xs.iter ().filter (…).collect () : Vec T`: the items are borrowed, and a
+-- `Vec T` of owned ones was meant, so they are cloned first.
+pub cloned_collect : String -> String
+cloned_collect line =
+  at = line.find ".collect () : Vec "
+  ascribed = (at.map (\a -> line[a + 18..line.len ()].trim_start ())).unwrap_or ""
+  borrowed = line.contains ".iter ()" && !["map", "cloned", "copied", "flat_map", "zip", "enumerate", "chars", "bytes"].iter ().any (\m -> line.contains (&".{m}"))
+  | at.is_some () && borrowed && !ascribed.starts_with '&' && !ascribed.starts_with '_' = line.replacen ".collect () : Vec " ".cloned ().collect () : Vec " 1
+  | _                                                                                  = line
+
+-- The script with its slips forgiven.
+pub forgiven : &str -> String
+forgiven script =
+  lines = script.lines ().collect () : Vec &str
+  names = Names {
+    renamed = reserved_bound (&lines),
+    braced = placeholders script,
+    bound = (lines.iter ().filter_map (\l -> (bound_name l).map (\b -> b.0))).collect (),
+  }
+  typed = (((reassigned (&lines)).into_iter ().map typed_collect).map cloned_collect).collect () : Vec String
+  code_of (&typed.join "\n") (&names)
+
+-- The end of the word at `i`.
+word_end : &[char] -> usize -> usize
+word_end cs i =
+  mut j = i
+  loop
+    | j >= cs.len () || !is_word cs[j] =
+      break
+    j += 1
+  j
+
+-- The end of the line at `i` (its newline, or the end).
+line_end : &[char] -> usize -> usize
+line_end cs i =
+  mut j = i
+  loop
+    | j >= cs.len () || cs[j] == '\n' =
+      break
+    j += 1
+  j
+
+-- Past a character literal at `i` (`'x'`, `'\n'`), or past a lone quote.
+char_end : &[char] -> usize -> usize
+char_end cs i =
+  | cs.get (i + 1) == Some (&'\\') =
+    mut j = i + 2
+    loop
+      | j >= cs.len () || cs[j] == '\'' || cs[j] == '\n' =
+        break
+      j += 1
+    (j + 1).min (cs.len ())
+  | cs.get (i + 2) == Some (&'\'') = i + 3
+  | _                              = i + 1
+
+-- Past a raw string whose `r` is at `i` (`r"…"`, `r#"…"#`).
+raw_end : &[char] -> usize -> usize
+raw_end cs i =
+  mut hashes = 0
+  loop
+    | cs.get (i + 1 + hashes) != Some (&'#') =
+      break
+    hashes += 1
+  mut j = i + 2 + hashes
+  mut end = cs.len ()
+  loop
+    | j >= cs.len () =
+      break
+    | cs[j] == '"' && (1..hashes + 1).all (\k -> cs.get (j + k) == Some (&'#')) =
+      end := j + 1 + hashes
+      break
+    j += 1
+  end
+
+-- Past a quoted run inside an interpolation that starts at `j`: up to the
+-- next `\"` when it opened with one, else the next unescaped `"`.
+quoted_end : &[char] -> usize -> bool -> usize
+quoted_end cs j escaped =
+  mut k = j
+  mut end = cs.len ()
+  loop
+    | k >= cs.len () || cs[k] == '\n' =
+      break
+    | escaped && cs[k] == '\\' && cs.get (k + 1) == Some (&'"') =
+      end := k + 2
+      break
+    | cs[k] == '\\' =
+      k += 2
+    | !escaped && cs[k] == '"' =
+      end := k + 1
+      break
+    | _ =
+      k += 1
+  end.min (cs.len ())
+
+-- The `}` that closes the interpolation opened at `i`, on its line.
+pub interp_end : &[char] -> usize -> Option usize
+interp_end cs i =
+  mut depth = 0
+  mut j = i
+  mut found = None
+  loop
+    | found.is_some () || j >= cs.len () || cs[j] == '\n' =
+      break
+    c = cs[j]
+    | c == '{' =
+      depth += 1
+      j += 1
+    | c == '}' =
+      depth -= 1
+      | depth == 0 = found := Some j
+      j += 1
+    | c == '"' =
+      j := quoted_end cs (j + 1) false
+    | c == '\\' && cs.get (j + 1) == Some (&'"') =
+      j := quoted_end cs (j + 2) true
+    | _ =
+      j += 1
+  found
+
+-- Past the string literal that opens at `i`, interpolations and all.
+string_end : &[char] -> usize -> usize
+string_end cs i =
+  mut j = i + 1
+  mut end = cs.len ()
+  loop
+    | j >= cs.len () =
+      break
+    c = cs[j]
+    | c == '\\' =
+      j += 2
+    | c == '"' =
+      end := j + 1
+      break
+    | c == '{' && cs.get (j + 1) == Some (&'{') =
+      j += 2
+    | c == '{' =
+      j := (interp_end cs j).map_or (j + 1) (\e -> e + 1)
+    | _ =
+      j += 1
+  end.min (cs.len ())
+
+-- Whether the `{` at `i` opens a JSON object or is `{}`: text, not an
+-- interpolation.
+pub literal_brace : &[char] -> usize -> bool
+literal_brace cs i =
+  mut j = i + 1
+  loop
+    | j >= cs.len () || cs[j] != ' ' =
+      break
+    j += 1
+  escaped = cs.get j == Some (&'\\') && cs.get (j + 1) == Some (&'"')
+  | cs.get j == Some (&'}') = true
+  | cs.get j == Some (&'"') || escaped =
+    start =
+      | escaped = j + 2
+      | _       = j + 1
+    mut k = quoted_end cs start escaped
+    loop
+      | k >= cs.len () || cs[k] != ' ' =
+        break
+      k += 1
+    cs.get k == Some (&':')
+  | _ = false
+
+-- What a backslash and the character after it become in a string.
+escape : Option char -> String
+escape next =
+  | next is Some c =
+    | ESCAPES.contains c = "\\{c}"
+    | c == '{'           = "\\\\{{{{".to_string ()
+    | c == '}'           = "\\\\}}}}".to_string ()
+    | _                  = "\\\\{c}"
+  | _              = "\\".to_string ()
+
+-- The string literal that opens at `start`, forgiven, and the index past it.
+-- Whether braces in a string hold shell or awk (`{print $1}`, `{c[$1]++}`,
+-- `{for (k in c) …}`), which no Voltaic interpolation can be.
+pub shellish : &str -> bool
+shellish inner =
+  t = inner.trim_start ()
+  keyword = ["for", "if", "while", "print", "printf"].iter ().any (\k -> t.starts_with k && (t[k.len ()..t.len ()].starts_with ' ' || t[k.len ()..t.len ()].starts_with '('))
+  inner.contains '$' || inner.contains ';' || inner.contains "++" || keyword
+
+-- Text of a string as it is, its braces literal and its escapes forgiven.
+literal_text : &[char] -> String
+literal_text cs =
+  mut out = String::new ()
+  mut i = 0
+  loop
+    | i >= cs.len () =
+      break
+    | cs[i] == '\\' =
+      out.push_str (&escape ((cs.get (i + 1)).copied ()))
+      i += 2
+    | cs[i] == '{' =
+      out.push_str "{{{{"
+      i += 1
+    | cs[i] == '}' =
+      out.push_str "}}}}"
+      i += 1
+    | _ =
+      out.push cs[i]
+      i += 1
+  out
+
+string_lit : &[char] -> usize -> &Names -> (String, usize)
+string_lit cs start names =
+  mut out = "\"".to_string ()
+  mut braces = 0
+  mut i = start + 1
+  mut done = false
+  loop
+    | done || i >= cs.len () =
+      break
+    c = cs[i]
+    next = (cs.get (i + 1)).copied ()
+    | c == '"' =
+      out.push c
+      i += 1
+      done := true
+    | c == '\\' =
+      out.push_str (&escape next)
+      i += 2
+    | c == '{' && next == Some '{' =
+      out.push_str "{{{{"
+      i += 2
+    | c == '}' && braces > 0 =
+      out.push_str "}}}}"
+      braces -= 1
+      i += 1
+    | c == '}' && next == Some '}' =
+      out.push_str "}}}}"
+      i += 2
+    | c == '{' && literal_brace cs i =
+      out.push_str "{{{{"
+      braces += 1
+      i += 1
+    | c == '{' =
+      end = (interp_end cs i).unwrap_or i
+      | end > i =
+        raw = (cs[i + 1..end].iter ()).collect () : String
+        inner = raw.replace "\\\"" "\""
+        | shellish (&raw) || (i > 0 && cs[i - 1] == '$') =
+          out.push_str "{{{{"
+          out.push_str (&literal_text (&cs[i + 1..end]))
+          out.push_str "}}}}"
+        | names.braced.contains (&"{{{inner}}}") =
+          out.push_str (&"{{{{{inner}}}}}")
+        | _ =
+          out.push '{'
+          out.push_str (&code_of (&inner) names)
+          out.push '}'
+        i := end + 1
+      | _ =
+        out.push c
+        i += 1
+    | _ =
+      out.push c
+      i += 1
+  (out, i.min (cs.len ()))
+
+-- The end of a closure argument that starts at `i`: the first `,` or closing
+-- bracket at its own depth, the end of the line, or a comment.
+group_end : &[char] -> usize -> usize
+group_end cs i =
+  mut depth = 0
+  mut j = i
+  mut end = cs.len ()
+  loop
+    | j >= cs.len () =
+      break
+    c = cs[j]
+    | c == '"' =
+      j := string_end cs j
+    | c == '\'' =
+      j := char_end cs j
+    | c == '\n' || (c == '-' && cs.get (j + 1) == Some (&'-')) =
+      end := j
+      break
+    | c == '(' || c == '[' || c == '{' =
+      depth += 1
+      j += 1
+    | (c == ')' || c == ']' || c == '}' || c == ',') && depth == 0 =
+      end := j
+      break
+    | c == ')' || c == ']' || c == '}' =
+      depth -= 1
+      j += 1
+    | _ =
+      j += 1
+  end
+
+-- The commas between the arguments of a call whose `(` is at `open`, when
+-- it has more than one argument and closes on its line.
+pub commas_of : &[char] -> usize -> Option (Vec usize)
+commas_of cs open =
+  mut depth = 0
+  mut j = open + 1
+  mut commas = Vec::new () : Vec usize
+  mut closed = None
+  loop
+    | closed.is_some () || j >= cs.len () =
+      break
+    c = cs[j]
+    | c == '"' =
+      j := string_end cs j
+    | c == '\'' =
+      j := char_end cs j
+    | c == '\n' =
+      closed := Some false
+    | c == '(' || c == '[' || c == '{' =
+      depth += 1
+      j += 1
+    | (c == ')' || c == ']' || c == '}') && depth == 0 =
+      closed := Some (c == ')')
+    | c == ')' || c == ']' || c == '}' =
+      depth -= 1
+      j += 1
+    | c == ',' && depth == 0 =
+      commas.push j
+      j += 1
+    | _ =
+      j += 1
+  | closed == Some true && !commas.is_empty () = Some commas
+  | _                                          = None
+
+-- Prelude functions whose first argument is only read (text or a value to
+-- show): a name or field passed to one is borrowed, so it is not moved.
+pub const BORROWING : [&str; 14] = ["read", "lines", "line_count", "search", "search_with", "glob", "tree", "symbols", "uses", "deps", "impact", "run", "json", "emit"]
+
+-- Every function of the prelude.
+pub const PRELUDE : [&str; 27] = ["read", "lines", "line_count", "search", "search_with", "glob", "tree", "symbols", "uses", "deps", "impact", "paths", "per_file", "count_of", "tally", "top", "run", "git", "git_status", "git_diff", "git_log", "gh", "gh_json", "issue", "pr", "json", "emit"]
+
+-- Whether the first argument after the space at `j` is itself a prelude
+-- call with arguments (`emit git (&["log"])`), which needs brackets; a name
+-- the script binds is a value, not the function.
+nested : &[char] -> usize -> &HashSet String -> bool
+nested cs j bound =
+  | cs.get j != Some (&' ') = false
+  | _                       =
+    k = word_end cs (j + 1)
+    inner = (cs[j + 1..k].iter ()).collect () : String
+    m =
+      | cs.get k == Some (&' ') = k + 1
+      | _                       = k
+    arg = (cs.get m).is_some_and (\c -> is_word (*c) || "(\"&['".contains (*c))
+    call = PRELUDE.contains (&inner.as_str ()) && !bound.contains (&inner) && arg && (cs.get k == Some (&' ') || cs.get k == Some (&'('))
+    call || method_arg cs (j + 1) || (cs.get (j + 1) == Some (&'(') && (chained cs (j + 1)).is_some ())
+
+-- Methods an author calls on an argument in passing (`emit xs.len ()`).
+const METHODS : [&str; 16] = ["len", "join", "trim", "to_string", "clone", "as_str", "unwrap_or", "unwrap", "count", "replace", "to_uppercase", "to_lowercase", "is_empty", "first", "last", "get"]
+
+-- Whether a method call starts at `i` (`xs.len ()`, `v.join (", ")`): as an
+-- argument, Voltaic would read it as a field and a second argument.
+method_arg : &[char] -> usize -> bool
+method_arg cs i =
+  mut k = i
+  loop
+    | k >= cs.len () || !(is_word cs[k] || cs[k] == '.') =
+      break
+    k += 1
+  path = (cs[i.min (k)..k].iter ()).collect () : String
+  last = (path.rsplit '.').next ().unwrap_or ""
+  open =
+    | cs.get k == Some (&' ') = k + 1
+    | _                       = k
+  close = close_of cs open
+  unit = close.is_some_and (\c -> (cs[open + 1..c].iter ()).all (\x -> x.is_whitespace ()))
+  path.contains '.' && !path.ends_with '.' && close.is_some () && (unit || METHODS.contains (&last))
+
+-- Whether the argument after the space at `j` is a bare name or field
+-- (`out`, `h.path`): not a literal, an index or already borrowed.
+borrowable : &[char] -> usize -> bool
+borrowable cs j =
+  starts = cs.get j == Some (&' ') && (cs.get (j + 1)).is_some_and (\c -> c.is_alphabetic () || *c == '_')
+  mut k = j + 1
+  loop
+    | k >= cs.len () || !(is_word cs[k] || cs[k] == '.') =
+      break
+    k += 1
+  mut m = k
+  loop
+    | m >= cs.len () || cs[m] != ' ' =
+      break
+    m += 1
+  rest = cs.get m
+  starts && !(cs[k - 1] == '.') && rest != Some (&'[') && cs.get k != Some (&'!')
+
+-- Whether a `|` here can open a Rust closure: after `(`, `,`, `$`, `=` or
+-- `move` on a line that has begun (a row's `|` starts its line).
+closure_start : &str -> bool
+closure_start out =
+  line = (out.rsplit '\n').next ().unwrap_or ""
+  t = line.trim_end ()
+  !t.trim ().is_empty () && ((last_shown line).is_some_and (\c -> "(,$=".contains c) || t.ends_with "move")
+
+-- A Rust closure's head at `i` (`|a, b: T|`, `||`) as Voltaic's
+-- (`\a b ->`, `\->`), and the index past it.
+pub rust_closure : &[char] -> usize -> Option (String, usize)
+rust_closure cs i =
+  | cs.get (i + 1) == Some (&'|') = Some ("\\->".to_string (), i + 2)
+  | _                             =
+    close = ((i + 1..cs.len ()).find (\k -> cs[*k] == '|' || cs[*k] == '\n'))?
+    inner = (cs[i + 1..close].iter ()).collect () : String
+    plain = cs[close] == '|' && !inner.trim ().is_empty () && inner.chars ().all (\c -> is_word c || " :,&()<>'".contains c)
+    | plain = Some ("\\{(params_of (&inner)).join " "} ->", close + 1)
+    | _     = None
+
+-- A Rust closure's parameters as Voltaic's: no types, no `&` or `mut`, a
+-- tuple pattern kept.
+params_of : &str -> Vec String
+params_of inner =
+  mut parts = Vec::new () : Vec String
+  mut part = String::new ()
+  mut depth = 0
+  mut it = inner.chars ()
+  loop
+    Some c = it.next () else break
+    | c == ',' && depth == 0 =
+      parts.push (std::mem::take (&mut part))
+    | _ =
+      | c == '(' || c == '<' = depth += 1
+      | c == ')' || c == '>' = depth -= 1
+
+      part.push c
+  parts.push part
+  ((parts.iter ().map (\p -> param_of p)).filter (\p -> !p.is_empty ())).collect ()
+
+param_of : &str -> String
+param_of p =
+  name = ((p.split ':').next ().unwrap_or "").trim ()
+  bare = (name.trim_start_matches '&').trim_start_matches "mut "
+  | bare.starts_with '(' && bare.ends_with ')' && !bare.contains ',' = bare[1..bare.len () - 1].trim ().to_string ()
+  | _                                                                = bare.trim ().to_string ()
+
+-- The last character written that is not a space.
+last_shown : &str -> Option char
+last_shown out = out.trim_end ().chars ().last ()
+
+-- Whether a `\` here is a closure passed as an argument without brackets:
+-- after a name, a closing bracket or a literal, but not after `move`.
+arg_position : &str -> bool
+arg_position out =
+  t = out.trim_end ()
+  after = (last_shown out).is_some_and (\c -> is_word c || c == ')' || c == ']' || c == '"')
+  after && !t.ends_with "move" && !t.ends_with "!"
+
+-- Whether a closure from `i` to `end` has a body on its line.
+has_body : &[char] -> usize -> usize -> bool
+has_body cs i end =
+  text = (cs[i..end].iter ()).collect () : String
+  | text.split_once "->" is Some (_, body) = !body.trim ().is_empty ()
+  | _                                      = false
+
+-- The places a `)` is still to be written, nearest last, with one more.
+pushed : Vec usize -> usize -> Vec usize
+pushed closes at =
+  mut all = closes
+  slot = (all.iter ().position (\x -> *x < at)).unwrap_or (all.len ())
+  all.insert slot at
+  all
+
+-- The `)` of a method's argument after the word ending at `j` when the
+-- chain goes on after it (`.split ("/").next ()`): Voltaic would hang the
+-- rest of the chain on the argument, and the author meant the call.
+pub chained : &[char] -> usize -> Option usize
+chained cs j =
+  open =
+    | cs.get j == Some (&' ') = j + 1
+    | _                       = j
+  close = (close_of cs open)?
+  inside = (cs[open + 1..close].iter ()).any (\c -> !c.is_whitespace ())
+  next = (cs.get (close + 2)).is_some_and (\c -> is_word (*c))
+  | inside && cs.get (close + 1) == Some (&'.') && next = Some close
+  | _                                                   = None
+
+-- The `)` that closes the `(` at `open`, on its line.
+pub close_of : &[char] -> usize -> Option usize
+close_of cs open =
+  mut depth = 0
+  mut j = open
+  mut found = None
+  loop
+    | found.is_some () || j >= cs.len () || cs[j] == '\n' || (j == open && cs[j] != '(' && cs[j] != '[') =
+      break
+    c = cs[j]
+    | c == '"' =
+      j := string_end cs j
+    | c == '\'' =
+      j := char_end cs j
+    | c == '(' || c == '[' || c == '{' =
+      depth += 1
+      j += 1
+    | c == ')' || c == ']' || c == '}' =
+      depth -= 1
+      | depth == 0 = found := Some j
+      j += 1
+    | _ =
+      j += 1
+  found
+
+-- Where the receiver of the method whose `.` ends `out` starts: back over
+-- names, dots and calls (`hits.iter ().map`), to before a bracketed start.
+pub receiver_start : &str -> usize
+receiver_start out =
+  cs = out.chars ().collect () : Vec char
+  mut k = cs.len ().saturating_sub 1
+  mut more = true
+  loop
+    | !more || k == 0 =
+      break
+    p = cs[k - 1]
+    | is_word p =
+      loop
+        | k == 0 || !is_word cs[k - 1] =
+          break
+        k -= 1
+      more := k > 0 && cs[k - 1] == '.'
+      | more =
+        k -= 1
+    | p == ')' || p == ']' =
+      k := opening (&cs) (k - 1)
+      | k >= 2 && cs[k - 1] == ' ' && is_word cs[k - 2] = k -= 1
+      | k > 0 && is_word cs[k - 1]                       = ()
+      | _                                                =
+        more := false
+    | _ =
+      more := false
+  (out.char_indices ().nth k).map_or (out.len ()) (\p -> p.0)
+
+-- The bracket that opens the one closing at `at`, going back.
+opening : &[char] -> usize -> usize
+opening cs at =
+  mut depth = 0
+  mut k = at + 1
+  mut found = 0
+  loop
+    | k == 0 =
+      break
+    k -= 1
+    | cs[k] == ')' || cs[k] == ']' = depth += 1
+    | cs[k] == '(' || cs[k] == '[' = depth -= 1
+
+    | depth == 0 =
+      found := k
+      break
+  found
+
+-- Whether a forgiven string literal interpolates (is a String, not a &str).
+pub interpolates : &str -> bool
+interpolates s =
+  cs = s.chars ().collect () : Vec char
+  mut i = 0
+  mut found = false
+  loop
+    | found || i >= cs.len () =
+      break
+    | cs[i] == '\\' || (cs[i] == '{' && cs.get (i + 1) == Some (&'{')) =
+      i += 2
+    | cs[i] == '{' =
+      found := true
+    | _ =
+      i += 1
+  found
+
+-- The ends of the plain string literals in the array that opens at `open`
+-- when it also holds an interpolated one: `["view", "{n}"]` mixes &str and
+-- String, so the plain ones become Strings too.
+pub mixed_plain : &[char] -> usize -> &Names -> Vec usize
+mixed_plain cs open names =
+  close = (close_of cs open).unwrap_or open
+  mut j = open + 1
+  mut depth = 0
+  mut plain = Vec::new () : Vec usize
+  mut mixed = false
+  loop
+    | j >= close =
+      break
+    c = cs[j]
+    | c == '"' && depth == 0 =
+      (s, e) = string_lit cs j names
+      | interpolates (&s) =
+        mixed := true
+      | _ =
+        plain.push e
+      j := e
+    | c == '"' =
+      j := string_end cs j
+    | c == '\'' =
+      j := char_end cs j
+    | c == '(' || c == '[' || c == '{' =
+      depth += 1
+      j += 1
+    | c == ')' || c == ']' || c == '}' =
+      depth -= 1
+      j += 1
+    | _ =
+      j += 1
+  | mixed = plain
+  | _     = Vec::new ()
+
+-- Code forgiven: strings, comments and the rewrites in code.
+code_of : &str -> &Names -> String
+code_of text names =
+  cs = text.chars ().collect () : Vec char
+  mut out = String::new ()
+  mut closes = Vec::new () : Vec usize
+  mut seps = Vec::new () : Vec usize
+  mut owned = Vec::new () : Vec usize
+  mut i = 0
+  loop
+    loop
+      | closes.last () != Some (&i) =
+        break
+      _closed = closes.pop ()
+      out.push ')'
+    | i >= cs.len () =
+      break
+    c = cs[i]
+    next = (cs.get (i + 1)).copied ()
+    | seps.contains (&i) =
+      out.push_str ") ("
+      i += 1
+      loop
+        | i >= cs.len () || cs[i] != ' ' =
+          break
+        i += 1
+    | c == '"' =
+      (s, j) = string_lit (&cs) i names
+      out.push_str (&s)
+      | owned.contains (&j) = out.push_str ".to_string ()"
+
+      i := j
+    | c == '-' && next == Some '-' =
+      j = line_end (&cs) i
+      out.extend (cs[i..j].iter ())
+      i := j
+    | c == '\'' =
+      j = char_end (&cs) i
+      out.extend (cs[i..j].iter ())
+      i := j
+    | c == '|' && closure_start (&out) && (rust_closure (&cs) i).is_some () =
+      (head, j) = (rust_closure (&cs) i).unwrap_or_default ()
+      out.push_str (&head)
+      i := j
+    | c == '\\' && arg_position (&out) =
+      end = group_end (&cs) i
+      | has_body (&cs) i end =
+        out.push '('
+        closes := pushed closes end
+      out.push c
+      i += 1
+    | c == '[' && next == Some ']' && last_shown (&out) == Some '=' =
+      out.push_str "Vec::new ()"
+      i += 2
+    | c == '[' =
+      owned.extend (mixed_plain (&cs) i names)
+      out.push c
+      i += 1
+    | is_word c =
+      j = word_end (&cs) i
+      w = (cs[i..j].iter ()).collect () : String
+      after = cs.get j
+      | w == "r" && (after == Some (&'"') || after == Some (&'#')) =
+        k = raw_end (&cs) i
+        out.extend (cs[i..k].iter ())
+        i := k
+      | _ =
+        method = i > 0 && cs[i - 1] == '.'
+        | method && chained (&cs) j is Some close =
+          out.insert (receiver_start (&out)) '('
+          closes := pushed closes (close + 1)
+
+        out.push_str (&w)
+        | names.renamed.contains (&w) && !method = out.push '_'
+
+        | after == Some (&'(') && !(c.is_ascii_digit ()) =
+          | commas_of (&cs) j is Some found =
+            out.push ' '
+            seps.extend found
+
+        | PRELUDE.contains (&w.as_str ()) && !method && nested (&cs) j (&names.bound) =
+          out.push_str " ("
+          closes := pushed closes (group_end (&cs) (j + 1))
+          i := j + 1
+        | BORROWING.contains (&w.as_str ()) && !method && borrowable (&cs) j =
+          out.push_str " &"
+          i := j + 1
+        | _ =
+          i := j
+    | _ =
+      out.push c
+      i += 1
+  out
+
+@cfg test
+f : &str -> String
+f s = forgiven s
+
+test "a tuple call is a call with each argument"
+  assert_eq! \-> f r#"x = search("TODO", "src")"# \-> r#"x = search ("TODO") ("src")"#
+  assert_eq! \-> f r#"s.replace("a", f(1, 2))"# \-> r#"s.replace ("a") (f (1) (2))"#
+  assert_eq! \-> f "rows.push((a, b))" \-> "rows.push((a, b))"
+  assert_eq! \-> f "emit(x)" \-> "emit(x)"
+  assert_eq! \-> f "g(a,\n  b)" \-> "g(a,\n  b)"
+  assert_eq! \-> f r#"h(a, [1, 2], "x, y", 'c')"# \-> r#"h (a) ([1, 2]) ("x, y") ('c')"#
+  assert_eq! \-> f "v[(1, 2)]" \-> "v[(1, 2)]"
+
+test "a closure argument gets its brackets"
+  assert_eq! \-> f r#"(xs.filter \l -> l.len () > 1).map \l -> l.trim ()"# \-> r#"(xs.filter (\l -> l.len () > 1)).map (\l -> l.trim ())"#
+  assert_eq! \-> f r#"xs.sort_by \a b -> b.1.cmp (&a.1)"# \-> r#"xs.sort_by (\a b -> b.1.cmp (&a.1))"#
+  assert_eq! \-> f r#"(xs.map (\x -> x)).count ()"# \-> r#"(xs.map (\x -> x)).count ()"#
+  assert_eq! \-> f r#"f $ \x -> x"# \-> r#"f $ \x -> x"#
+  assert_eq! \-> f r#"spawn move \-> 1"# \-> r#"spawn move \-> 1"#
+  assert_eq! \-> f "xs.map \\x ->\n  x" \-> "xs.map \\x ->\n  x"
+  assert_eq! \-> f r#"t (xs.map \x -> x, 2)"# \-> r#"t (xs.map (\x -> x), 2)"#
+  assert_eq! \-> f r#"xs.map \x -> x -- a note"# \-> r#"xs.map (\x -> x )-- a note"#
+
+test "regex escapes are backslashes, and interpolations take plain quotes"
+  assert_eq! \-> f r#"search "\bTODO\s*\(" ".""# \-> r#"search "\\bTODO\\s*\\(" ".""#
+  assert_eq! \-> f r#""a\{2\}""# \-> r#""a\\{{2\\}}""#
+  assert_eq! \-> f r#""\n\t\"\\""# \-> r#""\n\t\"\\""#
+  assert_eq! \-> f r#"emit "n={r[\"k\"]} {xs.join (\", \")}""# \-> r#"emit "n={r["k"]} {xs.join (", ")}""#
+  assert_eq! \-> f r#""{{{xs.join (", ")}}}""# \-> r#""{{{xs.join (", ")}}}""#
+  assert_eq! \-> f r##"r"\b(x)\s" r#"a"b"#"## \-> r##"r"\b(x)\s" r#"a"b"#"##
+  assert_eq! \-> f r#""x\"# \-> r#""x\"#
+  assert_eq! \-> f r#""{open""# \-> r#""{open""#
+
+test "a JSON object and {} in a string are text"
+  assert_eq! \-> f r#"json "{\"a\": {\"b\": 1}}""# \-> r#"json "{{\"a\": {{\"b\": 1}}}}""#
+  assert_eq! \-> f r#""{\"n\": {n}}""# \-> r#""{{\"n\": {n}}}""#
+  assert_eq! \-> f r#""{ }""# \-> r#""{{ }}""#
+  assert! \-> !literal_brace (&['{', ' ', '"', 'k', '"']) 0
+
+test "an empty list is a new Vec, and a reserved name is renamed"
+  assert_eq! \-> f "mut rows = []\nrows.push 1" \-> "mut rows = Vec::new ()\nrows.push 1"
+  assert_eq! \-> f "xs[]" \-> "xs[]"
+  assert_eq! \-> f "with = paths (&hits)\nwith.len ()\nx.with" \-> "with_ = paths (&hits)\nwith_.len ()\nx.with"
+  assert_eq! \-> f "type = 1\n\"type\"" \-> "type_ = 1\n\"type\""
+
+test "a mut name bound again in a deeper block is assigned"
+  assert_eq! \-> f "mut n = 0\nloop\n  n = n + 1\n  m = 2" \-> "mut n = 0\nloop\n  n := n + 1\n  m = 2"
+  assert_eq! \-> f "mut n = 0\nn = 5" \-> "mut n = 0\nn = 5"
+  assert_eq! \-> f "mut n = 0\nloop\n  n == 1" \-> "mut n = 0\nloop\n  n == 1"
+  assert_eq! \-> bound_name "  mut x = 1" \-> Some (("x".to_string (), true))
+  assert_eq! \-> bound_name "| a = b" \-> None
+  assert_eq! \-> bound_name "1x = 2" \-> None
+
+test "comments and character literals are kept as they are"
+  kept = "-- f(a, b) \\x\nc = '\\n'\nd = 'x'\ne = '"
+  assert_eq! \-> f kept \-> kept
+  assert_eq! \-> f "2(a, b)" \-> "2(a, b)"
+  assert_eq! \-> char_end (&['\'', '\\', 'n']) 0 \-> 3
+  assert_eq! \-> raw_end (&['r', '"', 'a']) 0 \-> 3
+  assert_eq! \-> interp_end (&['{', '\\', '"', 'a']) 0 \-> None
+
+test "a name or field passed to a reading prelude function is borrowed"
+  script = "emit out\nread h.path\nlines h.path h.line 3\nemit \"x\"\nemit (a)\nemit &b\nemit xs[0]\nx.read y\nemit format! \\-> 1\nemit 3\njson r.out"
+  wanted = "emit &out\nread &h.path\nlines &h.path h.line 3\nemit \"x\"\nemit (a)\nemit &b\nemit xs[0]\nx.read y\nemit format! \\-> 1\nemit 3\njson &r.out"
+  assert_eq! \-> f script \-> wanted
+
+test "a method chain that goes on after an argument is bracketed"
+  assert_eq! \-> f r#"(l.split ("/").next ().unwrap ())"# \-> r#"((l.split ("/")).next ().unwrap ())"#
+  assert_eq! \-> f r#"x = hits.iter ().map (f).count ()"# \-> r#"x = (hits.iter ().map (f)).count ()"#
+  assert_eq! \-> f r#"t = h.text.trim ().unwrap_or ("").to_string ()"# \-> r#"t = (h.text.trim ().unwrap_or ("")).to_string ()"#
+  assert_eq! \-> f r#"(a b).split ("x").len ()"# \-> r#"((a b).split ("x")).len ()"#
+  assert_eq! \-> f r#"v[0].get ("k").cloned ()"# \-> r#"(v[0].get ("k")).cloned ()"#
+  assert_eq! \-> f "a.b ().c ()" \-> "a.b ().c ()"
+  assert_eq! \-> f "a.b (x) .c" \-> "a.b (x) .c"
+  assert_eq! \-> close_of (&['x']) 0 \-> None
+
+test "gh's placeholders stay for gh"
+  assert_eq! \-> f r#"gh (&["api", "repos/{owner}/{repo}"])"# \-> r#"gh (&["api", "repos/{{owner}}/{{repo}}"])"#
+  bound = "owner = 1\nemit \"{{owner}}\""
+  assert_eq! \-> f bound \-> bound
+  named = r#"v = gh_json (&["repo", "view"])
+gh (&["api", "repos/{owner}/{repo}"])"#
+  assert! \-> (f named).ends_with r#""repos/{{owner}}/{{repo}}"])"# \-> "{f named}"
+
+test "a Rust closure is a Voltaic one"
+  assert_eq! \-> f r#"(f.split (|c: char| !c.is_alphanumeric ())).next ()"# \-> r#"(f.split (\c -> !c.is_alphanumeric ())).next ()"#
+  assert_eq! \-> f "xs.sort_by (|a, b| b.1.cmp (&a.1))" \-> "xs.sort_by (\\a b -> b.1.cmp (&a.1))"
+  assert_eq! \-> f "g = move || 1" \-> "g = move \\-> 1"
+  assert_eq! \-> f "xs.map (|&(a, b): &(u8, u8)| a)" \-> "xs.map (\\(a, b) -> a)"
+  assert_eq! \-> f "xs.map (|(x)| x)" \-> "xs.map (\\x -> x)"
+  assert_eq! \-> f "| a = b\n| _ = c" \-> "| a = b\n| _ = c"
+  assert_eq! \-> f "x = a || b" \-> "x = a || b"
+  assert_eq! \-> f "y = (a | b)" \-> "y = (a | b)"
+  assert_eq! \-> f "z = (|x" \-> "z = (|x"
+
+test "shell and awk braces in a string are text"
+  assert_eq! \-> f r#"run "awk '{print $1}' f""# \-> r#"run "awk '{{print $1}}' f""#
+  assert_eq! \-> f r#"run "awk 'NF>1{c[$1]++} END{for(k in c) print k\"\t\"c[k]}'""# \-> r#"run "awk 'NF>1{{c[$1]++}} END{{for(k in c) print k\"\t\"c[k]}}'""#
+  assert! \-> !shellish "x.len ()"
+  assert! \-> shellish "if (a) b"
+
+test "plain strings in a list with an interpolated one are Strings"
+  assert_eq! \-> f r#"gh (&["pr", "view", "{n}"])"# \-> r#"gh (&["pr".to_string (), "view".to_string (), "{n}"])"#
+  assert_eq! \-> f r#"gh (&["pr", "list", "{{x}}"])"# \-> r#"gh (&["pr", "list", "{{x}}"])"#
+  assert_eq! \-> f r#"x = [f ("a"), "{b}"]"# \-> r#"x = [f ("a"), "{b}"]"#
+  assert! \-> !interpolates r#""a\{""#
+
+test "a prelude call as the first argument of another is bracketed"
+  assert_eq! \-> f r#"emit git (&["log"])"# \-> r#"emit (git (&["log"]))"#
+  assert_eq! \-> f "emit git_status ()" \-> "emit (git_status ())"
+  assert_eq! \-> f "x = top 3 (tally v)\nemit read \"a\" -- note" \-> "x = top 3 (tally v)\nemit (read \"a\" )-- note"
+  assert_eq! \-> f "lines = 2\nemit lines" \-> "lines = 2\nemit &lines"
+  assert_eq! \-> f "lines = read \"a\"\nemit lines.len ()" \-> "lines = read \"a\"\nemit (lines.len ())"
+  assert_eq! \-> f "emit xs.join (\", \")\nlines h.path (h.line) 5" \-> "emit (xs.join (\", \"))\nlines &h.path (h.line) 5"
+
+test "a collect with no type is a Vec, and a dollar brace in a string is shell"
+  assert_eq! \-> f "v = (xs.iter ()).collect ()" \-> "v = (xs.iter ()).collect () : Vec _"
+  assert_eq! \-> f "v = (xs.into_iter ()).collect () : Vec String" \-> "v = (xs.into_iter ()).collect () : Vec String"
+  assert_eq! \-> f "emit (xs.collect ())" \-> "emit (xs.collect ())"
+  assert_eq! \-> f r#"run "d=${d%/}; echo $d""# \-> r#"run "d=${{d%/}}; echo $d""#
+
+test "borrowed items collected into a Vec of owned ones are cloned"
+  assert_eq! \-> f "t = (hits.iter ().filter (\\h -> h.line > 1)).collect () : Vec Hit" \-> "t = (hits.iter ().filter (\\h -> h.line > 1)).cloned ().collect () : Vec Hit"
+  assert_eq! \-> f "t = (hits.iter ().map (\\h -> h.line)).collect () : Vec usize" \-> "t = (hits.iter ().map (\\h -> h.line)).collect () : Vec usize"
+  assert_eq! \-> f "t = (hits.iter ().filter (\\h -> true)).collect () : Vec &Hit" \-> "t = (hits.iter ().filter (\\h -> true)).collect () : Vec &Hit"
+  assert_eq! \-> f "t = (hits.iter ().filter (\\h -> true)).collect ()" \-> "t = (hits.iter ().filter (\\h -> true)).collect () : Vec _"
+  assert_eq! \-> f "emit (xs.iter ().map (\\h -> h)).collect () : Vec String" \-> "emit ((xs.iter ().map (\\h -> h)).collect () : Vec String)"

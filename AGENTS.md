@@ -13,6 +13,7 @@ binary `vscript`) and a flake (package, overlay, checks). It is part of a set of
 | `prelude/reference.txt` | The `run` tool's description: keep it under ~600 tokens |
 | `session/` | The warm session's manifests and the prelude crate's lib.rs, written under the cache |
 | `src/cli.vlt` | Pure: the command line |
+| `src/forgive.vlt` | Pure: a script's usual slips, forgiven before it is compiled; each rewrite stays on its line |
 | `src/program.vlt` | Pure: the program a script becomes, the session's files and its name |
 | `src/diag.vlt` | Pure: Voltaic and rustc errors, and stops, at script lines |
 | `src/broker.vlt` | Pure: which requests a script may make |
@@ -25,6 +26,7 @@ binary `vscript`) and a flake (package, overlay, checks). It is part of a set of
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
 | `tests/vlt` | Tests of the binary itself |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
+| `bench/` | The first-try compile benchmark: `run.sh` (live `claude -p` sessions, on demand, never in CI), `recheck.sh` (saved scripts against a new build), `tasks.tsv` |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
 | `bin/onboard` | GitHub settings, topic and the `main` ruleset (`.github/rulesets/main.json`) |

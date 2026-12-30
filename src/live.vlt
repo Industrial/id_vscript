@@ -10,7 +10,8 @@ import std::io::{BufRead, BufReader, Write}
 import std::path::Path
 import std::process::{ChildStdin, ChildStdout, Command, ExitCode, Stdio}
 import std::sync::{Arc, Mutex, PoisonError}
-import std::sync::atomic::{AtomicU8, Ordering}
+import std::sync::atomic::{AtomicBool, AtomicU8, Ordering}
+import std::time::{Duration, Instant}
 
 import id_effect::{Effect, Layer, Never, fail, succeed, suspend, sync}
 
@@ -21,7 +22,7 @@ import crate::cli::Source
 import crate::ports::{AppEnv, Build, Built, Call, Child, Emitted, Exit, Exiting, Finished, Host, Launch, Machine, Printer, Stderr, Stdout, env}
 import crate::prelude::wire::{Reply, refused}
 import crate::program::{session_files, session_name}
-import crate::runner::{CAP, Settings}
+import crate::runner::{CAP, Settings, TIMEOUT}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -170,23 +171,68 @@ fed pipe text =
     (p.write_all (t.as_bytes ())).ok ()
   ()
 
--- The script as it runs: its pipes, the process, and its stderr's file.
+-- The script as it runs: its pipes, the process, its stderr's file, the
+-- moment its wall-clock limit ends, and whether it was stopped there.
 data LiveChild
   input  (Mutex (Option ChildStdin))
   output (Mutex (BufReader ChildStdout))
   child  (Mutex std::process::Child)
   stderr_file String
+  deadline Instant
+  late   AtomicBool
 
+-- The script's next line; at its deadline, the script is killed and what
+-- it had printed of a line is the last line.
 next_line : &LiveChild -> Option String
 next_line c =
-  mut line = String::new ()
   mut out = c.output.lock ().unwrap_or_else PoisonError::into_inner
-  | out.read_line (&mut line) is Ok n =
-    | n == 0 = None
-    | _      =
-      | line.ends_with '\n' = line.pop ()
-      Some line
-  | _                                 = None
+  got = line_by (&mut out) c.deadline
+  | got is Ok line      = line
+  | got is Err partial  =
+    c.late.store true Ordering::SeqCst
+    _killed = (c.child.lock ().unwrap_or_else PoisonError::into_inner).kill ()
+    | partial.is_empty () = None
+    | _                   = Some partial
+
+rust
+  /// A line of the script's stdout, waited for no later than `deadline`:
+  /// `Err` with what came of a line when the deadline passed first. The wait
+  /// is `poll` on the pipe, so a script blocked without using CPU cannot
+  /// hold its caller past the deadline.
+  fn line_by(
+    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    deadline: std::time::Instant,
+  ) -> Result<Option<String>, String> {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+      let buffered = reader.buffer();
+      if let Some(at) = buffered.iter().position(|b| *b == b'\n') {
+        line.extend_from_slice(&buffered[..at]);
+        reader.consume(at + 1);
+        return Ok(Some(text(&line)));
+      }
+      let n = buffered.len();
+      line.extend_from_slice(buffered);
+      reader.consume(n);
+      let left = deadline.saturating_duration_since(std::time::Instant::now());
+      let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+      let mut fd = libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+      // SAFETY: one valid pollfd, and the count says one.
+      let ready = if ms == 0 { 0 } else { unsafe { libc::poll(&mut fd, 1, ms) } };
+      if ready == 0 {
+        return Err(text(&line));
+      }
+      let more = if ready < 0 { Ok(true) } else { reader.fill_buf().map(|b| !b.is_empty()) };
+      match more {
+        Ok(true) => {}
+        Ok(false) => return Ok((!line.is_empty()).then(|| text(&line))),
+        Err(_) => return Ok(None),
+      }
+    }
+  }
 
 sent : &LiveChild -> String -> ()
 sent c line =
@@ -205,6 +251,7 @@ ended c =
   Finished {
     code,
     stderr = (std::fs::read_to_string (&c.stderr_file)).unwrap_or_default (),
+    late = c.late.load Ordering::SeqCst,
   }
 
 -- An exit status as a number: the code, or 128 + the signal.
@@ -226,7 +273,7 @@ instance Child LiveChild
   wait it = succeed (ended it)
 
 -- The compiled script started: no environment but its scratch directory, in
--- the scratch directory, with CPU and file-size limits. The sandbox itself
+-- the scratch directory, with CPU, file-size and wall-clock limits. The sandbox itself
 -- is the script's first act (prelude/sandbox.vlt).
 pub launched : Launch -> Result (Arc (dyn Child + Send + Sync)) String
 launched l =
@@ -251,6 +298,8 @@ launched l =
     output = Mutex::new (BufReader::new output),
     child = Mutex::new child,
     stderr_file,
+    deadline = Instant::now () + Duration::from_secs l.seconds,
+    late = AtomicBool::new false,
   }
   Ok shared
 
@@ -350,6 +399,13 @@ cache_root own xdg home =
     base = home.unwrap_or ("/tmp".to_string ())
     "{base}/.cache/vscript"
 
+-- The wall-clock limit from VSCRIPT_TIMEOUT: whole seconds above 0, else
+-- the default.
+pub timeout_of : Option String -> u64
+timeout_of value =
+  parsed = ((value.and_then (\v -> (v.trim ().parse () : Result u64 std::num::ParseIntError).ok ())).filter (\n -> *n > 0))
+  parsed.unwrap_or TIMEOUT
+
 pub settings : Settings
 settings =
   root = cache_root (env_of "VSCRIPT_CACHE") (env_of "XDG_CACHE_HOME") (env_of "HOME")
@@ -361,6 +417,7 @@ settings =
     cwd,
     cap = CAP,
     online = false,
+    timeout = timeout_of (env_of "VSCRIPT_TIMEOUT"),
   }
 
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
@@ -466,6 +523,7 @@ test "the script process: lines out, replies in, its end and stderr"
   child = ((LiveMachine.spawn (Launch {
     binary = script,
     run = dir.clone (),
+    seconds = 30,
   })).block_on ()).into_result ()
   assert! \-> child.is_ok ()
   c = child.unwrap_or_else (\_ -> panic! \-> "spawned")
@@ -480,10 +538,12 @@ test "the script process: lines out, replies in, its end and stderr"
   assert_eq! \-> f.ok () \-> Some (Finished {
     code = 3,
     stderr = "oops\n".to_string (),
+    late = false,
   })
   gone = (LiveMachine.spawn (Launch {
     binary = "/no/such/binary".to_string (),
     run = dir,
+    seconds = 30,
   })).block_on ().into_result ()
   assert! \-> gone.is_err ()
 
@@ -555,3 +615,36 @@ test "a build runs cargo under the session's lock and copies the binary out"
 test "input lines, and the end of input"
   assert_eq! \-> line_from (std::io::Cursor::new (b"a\nb\n".to_vec ())) \-> Some ("a\n".to_string ())
   assert_eq! \-> line_from (std::io::Cursor::new (Vec::new ())) \-> None
+
+test "a script blocked past its wall-clock limit is killed, and what it printed is kept"
+  dir = temp "late"
+  script = "{dir}/slow.sh"
+  -- `read` waits on stdin, which vscript holds open: blocked, using no CPU.
+  (std::fs::write (&script) "#!/bin/sh\necho one\nprintf part\nread x\n").ok ()
+  _chmod = tooled (Call {
+    program = "chmod".to_string (),
+    args = ["+x".to_string (), script.clone ()].to_vec (),
+    input = None,
+    cwd = dir.clone (),
+  })
+  started = Instant::now ()
+  child = ((LiveMachine.spawn (Launch {
+    binary = script,
+    run = dir.clone (),
+    seconds = 1,
+  })).block_on ()).into_result ()
+  c = child.unwrap_or_else (\_ -> panic! \-> "spawned")
+  first = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> first.ok () \-> Some (Some ("one".to_string ()))
+  partial = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> partial.ok () \-> Some (Some ("part".to_string ()))
+  end = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> end.ok () \-> Some None
+  f = ((c.wait ()).block_on ().into_result ()).unwrap_or_else (\_ -> panic! \-> "waited")
+  assert! \-> f.late
+  assert_eq! \-> f.code \-> 137
+  assert! \-> started.elapsed () < Duration::from_secs 10
+  assert_eq! \-> timeout_of (Some ("5".to_string ())) \-> 5
+  assert_eq! \-> timeout_of (Some ("0".to_string ())) \-> TIMEOUT
+  assert_eq! \-> timeout_of (Some ("x".to_string ())) \-> TIMEOUT
+  assert_eq! \-> timeout_of None \-> TIMEOUT
