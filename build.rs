@@ -1,4 +1,4 @@
-//! Compile `src/*.vlt` into `OUT_DIR` and `tests/vlt/*.vlt` into `OUT_DIR/tests`,
+//! Compile `prelude/*.vlt` into `OUT_DIR/prelude`, `src/*.vlt` into `OUT_DIR` and `tests/vlt/*.vlt` into `OUT_DIR/tests`,
 //! with Voltaic as a library: no `voltaic` binary at build time. Adapted from
 //! Voltaic's `examples/cargo-project/build.rs`.
 
@@ -25,6 +25,11 @@ fn main() {
     let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script");
     let out = Path::new(&out);
     std::fs::create_dir_all(out.join("tests")).expect("OUT_DIR is writable");
+    std::fs::create_dir_all(out.join("prelude")).expect("OUT_DIR is writable");
+    // The prelude: compiled into the library and embedded in the binary,
+    // which writes it into the warm session (src/program.vlt).
+    compile("prelude", &out.join("prelude"));
+    println!("cargo::rerun-if-changed=session");
     compile("src", out);
     compile("tests/vlt", &out.join("tests"));
 }

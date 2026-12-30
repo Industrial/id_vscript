@@ -1,0 +1,18 @@
+# Written as Cargo.toml in the session (a Cargo.toml here would make cargo
+# package leave this directory out as a crate of its own).
+# The prelude a script is written over: id_vscript's prelude/*.vlt, as the
+# Rust Voltaic made of them. The dependencies are id_vscript's own, at the
+# versions of its Cargo.lock (copied beside the session's manifest).
+[package]
+name = "vscript_prelude"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+id_effect = { version = "=0.13.0", default-features = false }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }

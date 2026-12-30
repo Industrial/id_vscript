@@ -1,10 +1,20 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vtemplate [NAME]\n       vtemplate --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vscript run FILE | -     run a Voltaic script (- reads it from stdin)\n       vscript -e 'SCRIPT'       run the script given inline\n       vscript warm              build the prelude once, so the first script is fast\n       vscript mcp               the MCP server on stdio (tool `run`)\n       vscript reference         the prelude's functions, as the MCP tool describes them\n       vscript --version | --help\n\n  VSCRIPT_CACHE sets the warm session's directory (default $XDG_CACHE_HOME/vscript)."
+
+-- Where the script comes from.
+@derive Debug Clone PartialEq Eq
+pub data Source
+  = File String
+  | Stdin
+  | Inline String
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Run Source
+  | Warm
+  | Mcp
+  | Reference
   | Help
   | Version
 
@@ -12,31 +22,40 @@ pub data Command
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  second = (args.get 1).map (\a -> a.to_string ())
+  n = args.len ()
+  | first == "--help" || first == "-h" || first.is_empty () = Ok Command::Help
+  | first == "--version"                                    = Ok Command::Version
+  | n > 2                                                   = Err "too many arguments: {n}"
+  | first == "run" && second == Some ("-".to_string ())     = Ok (Command::Run Source::Stdin)
+  | first == "run"                                          = (second.map (\f -> Command::Run (Source::File f))).ok_or ("run needs a FILE, or - for stdin".to_string ())
+  | first == "-e"                                           = (second.map (\s -> Command::Run (Source::Inline s))).ok_or ("-e needs a script".to_string ())
+  | n > 1                                                   = Err "{first} takes no arguments"
+  | first == "warm"                                         = Ok Command::Warm
+  | first == "mcp"                                          = Ok Command::Mcp
+  | first == "reference"                                    = Ok Command::Reference
+  | _                                                       = Err "no command named {first}"
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+test "the commands"
+  assert_eq! \-> parse_args (&words (&["run", "a.vlt"])) \-> Ok (Command::Run (Source::File ("a.vlt".to_string ())))
+  assert_eq! \-> parse_args (&words (&["run", "-"])) \-> Ok (Command::Run Source::Stdin)
+  assert_eq! \-> parse_args (&words (&["-e", "emit \"x\""])) \-> Ok (Command::Run (Source::Inline ("emit \"x\"".to_string ())))
+  assert_eq! \-> parse_args (&words (&["warm"])) \-> Ok Command::Warm
+  assert_eq! \-> parse_args (&words (&["mcp"])) \-> Ok Command::Mcp
+  assert_eq! \-> parse_args (&words (&["reference"])) \-> Ok Command::Reference
 
 test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&[]) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no command named --loud".to_string ())
+  assert_eq! \-> parse_args (&words (&["run"])) \-> Err ("run needs a FILE, or - for stdin".to_string ())
+  assert_eq! \-> parse_args (&words (&["-e"])) \-> Err ("-e needs a script".to_string ())
+  assert_eq! \-> parse_args (&words (&["warm", "x"])) \-> Err ("warm takes no arguments".to_string ())
+  assert_eq! \-> parse_args (&words (&["run", "a", "b"])) \-> Err ("too many arguments: 3".to_string ())

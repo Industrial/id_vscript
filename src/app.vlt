@@ -1,45 +1,17 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`: the command line, a
+-- script run, the warm-up and the MCP server. Every decision is elsewhere;
+-- this file only sequences effects, and its tests run it on in-memory
+-- capabilities (`fake.vlt`).
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Effect, Need, Never, Schedule, need, succeed}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Command, USAGE, parse_args}
+import crate::mcp::{Incoming, classify, result_line}
+import crate::ports::{AppEnv, Exit, Host, Stderr, Stdout}
+import crate::program::REFERENCE
+import crate::runner::{Outcome, Settings, run_script, warm}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
-
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vtemplate {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vtemplate: {why}\n{USAGE}\n",
-    code = 2,
-  }
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,22 +28,68 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+said : String -> u8 -> Effect () Never AppEnv
+said text code = (say text).flat_map (move \_ -> exit_with code)
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+-- An outcome on stdout; exit 1 when it is a failure.
+shown : Outcome -> Effect () Never AppEnv
+shown o =
+  code =
+    | o.failed = 1
+    | _        = 0
+  said "{o.text}\n" code
+
+-- One MCP line read and answered; false when stdin has ended.
+mcp_step : Host -> Settings -> Effect bool Never AppEnv
+mcp_step host s =
+  h = host.clone ()
+  ((host.inner.line ()).any_env ()).flat_map (move \got -> mcp_line h s got)
+
+mcp_line : Host -> Settings -> Option String -> Effect bool Never AppEnv
+mcp_line host s got =
+  | got is Some line =
+    incoming = classify (&line)
+    | incoming is Incoming::Answer out   = (say "{out}\n").map (\_ -> true)
+    | incoming is Incoming::Run id script = ((run_script host s script).any_env ()).flat_map (move \o -> (say "{result_line id (&o)}\n").map (\_ -> true))
+    | _                                  = succeed true
+  | _                = succeed false
+
+-- The MCP server: a line at a time while stdin is open.
+pub serve : Host -> Settings -> Effect () Never AppEnv
+serve host s =
+  looped = Effect::repeat (move \-> mcp_step (host.clone ()) (s.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+  looped.flat_map (\_ -> exit_with 0)
+
+-- The command line, run.
+pub program : Host -> Settings -> Vec String -> Effect () Never AppEnv
+program host s args =
+  parsed = parse_args (&args)
+  | parsed is Err why                    = (warn "vscript: {why}\n{USAGE}\n").flat_map (\_ -> exit_with 2)
+  | parsed is Ok (Command::Help)           = said "{USAGE}\n" 0
+  | parsed is Ok (Command::Version)        = said "vscript {VERSION}\n" 0
+  | parsed is Ok (Command::Reference)      = said "{REFERENCE}\n" 0
+  | parsed is Ok (Command::Warm)           = ((warm host s).any_env ()).flat_map shown
+  | parsed is Ok (Command::Mcp)            = serve host s
+  | parsed is Ok (Command::Run source)   =
+    h = host.clone ()
+    read = ((host.inner.input source).map (\t -> Ok t)).catch (\why -> succeed (Err why))
+    (read.any_env ()).flat_map (move \r -> sourced h s r)
+
+sourced : Host -> Settings -> Result String String -> Effect () Never AppEnv
+sourced host s r =
+  | r is Ok script = ((run_script host s script).any_env ()).flat_map shown
+  | r is Err why   = (warn "vscript: {why}\n").flat_map (\_ -> exit_with 2)
+
+-- In-memory stdout, stderr and status that record what they were given.
 
 @cfg test
 import std::sync::{Arc, Mutex, PoisonError}
 
 @cfg test
 import id_effect::{Layer, run_test, sync}
+
+@cfg test
+import crate::fake::{Plan, host_of}
 
 @cfg test
 import crate::ports::{Exiting, Printer, env}
@@ -105,7 +123,6 @@ store cell code =
   *held := Some code
   ()
 
--- What a run printed and the status it set.
 @derive Debug Clone PartialEq Eq
 @cfg test
 data Ran
@@ -114,8 +131,8 @@ data Ran
   code (Option u8)
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
+ran_with : Plan -> &[&str] -> Ran
+ran_with plan args =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
@@ -134,29 +151,75 @@ ran args =
       code = Arc::clone $ &code,
     }),
   }
+  (host, _log) = host_of plan
+  s = Settings {
+    dir = "/c/s".to_string (),
+    spill = "/c/spill".to_string (),
+    cwd = "/w".to_string (),
+    cap = crate::runner::CAP,
+    online = false,
+  }
   layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  _exit = run_test $ (program host s ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+@cfg test
+ran : &[&str] -> Ran
+ran args = ran_with (Plan::default ()) args
 
-test "help and version print and exit 0"
+test "help, version and the reference print and exit 0"
   help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
+  assert! \-> help.out.starts_with "usage: vscript" \-> "{help.out}"
   assert_eq! \-> help.code \-> Some 0
   version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> version.out \-> format! \-> "vscript {VERSION}\n"
+  reference = ran (&["reference"])
+  assert_eq! \-> reference.out \-> format! \-> "{REFERENCE}\n"
 
 test "a bad command line exits 2 with the usage on stderr"
   r = ran (&["--loud"])
   assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
+  assert! \-> r.err.starts_with "vscript: no command named --loud\nusage:" \-> "{r.err}"
   assert_eq! \-> r.code \-> Some 2
+
+test "a script from stdin runs; a file that cannot be read exits 2"
+  r = ran_with (Plan {
+    lines = ["42".to_string ()].to_vec (),
+    input = "42".to_string (),
+    ...Plan::default ()
+  }) (&["run", "-"])
+  assert_eq! \-> r.out \-> "42\n"
+  assert_eq! \-> r.code \-> Some 0
+  bad = ran (&["run", "/no/such.vlt"])
+  assert_eq! \-> bad.err \-> "vscript: cannot read /no/such.vlt\n"
+  assert_eq! \-> bad.code \-> Some 2
+
+test "a failing script exits 1; warm exits 0"
+  r = ran_with (Plan {
+    no_compile = true,
+    ...Plan::default ()
+  }) (&["-e", "x ="])
+  assert! \-> r.out.starts_with "vscript: the script does not compile" \-> "{r.out}"
+  assert_eq! \-> r.code \-> Some 1
+  w = ran (&["warm"])
+  assert_eq! \-> w.out \-> "vscript: warm in /c/s\n"
+  assert_eq! \-> w.code \-> Some 0
+
+test "the MCP server answers each line until stdin ends"
+  init = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+  call = "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{{\"script\":\"1\"}}}}}}"
+  note = "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}"
+  r = ran_with (Plan {
+    lines = ["1".to_string ()].to_vec (),
+    stdin = [init.to_string (), note.to_string (), call.to_string ()].to_vec (),
+    ...Plan::default ()
+  }) (&["mcp"])
+  answers = r.out.lines ().collect () : Vec &str
+  assert_eq! \-> answers.len () \-> 2
+  assert! \-> answers[0].contains "\"serverInfo\""
+  assert! \-> answers[1].contains "\"text\":\"1\"" \-> "{r.out}"
+  assert_eq! \-> r.code \-> Some 0

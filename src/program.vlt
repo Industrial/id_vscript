@@ -1,0 +1,137 @@
+-- The warm session's files and the program a script becomes (pure).
+--
+-- A script is the body of `main` in a program over the prelude: vscript
+-- writes it, indented, with its last top-level expression bound to the value
+-- shown last (statements stay statements, so the map places each). The first
+-- lines are fixed, so a place in the program is a place in
+-- the script `HEADER` lines up and `INDENT` columns left.
+
+-- The prelude as Voltaic made it, and the session's manifests: written into
+-- the session directory, never read from the source tree at run time.
+pub const PRELUDE : [(&str, &str); 7] = [("prelude/wire.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/wire.rs"))), ("prelude/ports.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/ports.rs"))), ("prelude/live.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/live.rs"))), ("prelude/render.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/render.rs"))), ("prelude/sandbox.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/sandbox.rs"))), ("prelude/api.rs", include_str!(concat!(env!("OUT_DIR"), "/prelude/api.rs"))), ("prelude/lib.rs", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/session/prelude/lib.rs")))]
+
+pub const MANIFESTS : [(&str, &str); 3] = [("Cargo.toml", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/session/Cargo.toml.in"))), ("prelude/Cargo.toml", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/session/prelude/Cargo.toml.in"))), ("Cargo.lock", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")))]
+
+pub const HEADER : usize = 5
+
+pub const INDENT : usize = 2
+
+-- The binding the last value is shown from.
+pub const VALUE : &str = "vscript_value = "
+
+-- Every file of the session: path in the session directory, and text.
+pub session_files : Vec (String, String)
+session_files = ((PRELUDE.iter ().chain (MANIFESTS.iter ())).map (\f -> (f.0.to_string (), f.1.to_string ()))).collect ()
+
+-- FNV-1a over the files: a new prelude is a new session directory.
+pub fingerprint : &[(String, String)] -> String
+fingerprint files =
+  mut h = 14695981039346656037u64
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    mut bytes = f.0.bytes ().chain (f.1.bytes ())
+    loop
+      Some b = bytes.next () else break
+      h := (h ^ (u64::from b)).wrapping_mul 1099511628211
+  format! \-> "{h:016x}"
+
+-- The session directory's name: the crate's version and the fingerprint.
+pub session_name : &str -> &[(String, String)] -> String
+session_name version files =
+  print = fingerprint files
+  "{version}-{&print[0..12]}"
+
+-- Whether a top-level line is a statement whose value is not the script's:
+-- a binding or an assignment (an `=` that is not part of `==`, `<=`, `>=` or
+-- `!=`, before any string), a guard row, a comment, a block or a loop.
+pub is_statement : &str -> bool
+is_statement line =
+  head = (line.split '"').next ().unwrap_or ""
+  bytes = head.as_bytes ()
+  mut found = false
+  mut i = 0
+  loop
+    | i >= bytes.len () =
+      break
+    | bytes[i] == b'=' =
+      before = i > 0 && (b"=!<>".contains (&bytes[i - 1]))
+      after = i + 1 < bytes.len () && bytes[i + 1] == b'='
+      | !before && !after = found := true
+      | after             = i += 1
+    i += 1
+  starts = ["|", "--", "rust", "loop", "Some ", "mut "].iter ().any (\p -> line.starts_with p)
+  found || starts || line.ends_with '='
+
+-- The script as the body of `main`; its last top-level expression, if any,
+-- is the value shown last.
+pub program_of : &str -> String
+program_of script =
+  mut out = "import vscript_prelude::*\n\nmain : ()\nmain =\n  vscript_prelude::begin ()\n".to_string ()
+  lines = (script.trim_end ()).lines ().collect () : Vec &str
+  last = lines.iter ().rposition (\l -> !l.trim ().is_empty ())
+  valued = last.filter (\n -> !lines[*n].starts_with ' ' && !is_statement lines[*n])
+  mut it = lines.iter ().enumerate ()
+  loop
+    Some (n, line) = it.next () else break
+    | !line.trim ().is_empty () = out.push_str "  "
+
+    | valued == Some n = out.push_str VALUE
+
+    out.push_str line
+    out.push '\n'
+  | valued.is_none () = out.push_str "  vscript_value = ()\n"
+
+  out.push_str "  vscript_prelude::finish (&vscript_value)\n  ()\n"
+  out
+
+-- A program line and column to the script's, if it is in the script.
+pub script_place : usize -> usize -> Option (usize, usize)
+script_place line col =
+  | line <= HEADER = None
+  | _              = Some (line - HEADER, (col.saturating_sub INDENT).max 1)
+
+-- The prelude as the MCP tool describes it: signatures and the language's
+-- sharp edges, for writing a script without reading anything else.
+pub const REFERENCE : &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/prelude/reference.txt"))
+
+test "a script becomes the body of main, its last expression the shown value"
+  p = program_of "x = 1\n\nemit \"a\"\nx"
+  lines = p.lines ().collect () : Vec &str
+  assert_eq! \-> lines[HEADER] \-> "  x = 1"
+  assert_eq! \-> lines[HEADER + 1] \-> ""
+  assert_eq! \-> lines[HEADER + 3] \-> "  vscript_value = x"
+  assert! \-> p.ends_with "  vscript_prelude::finish (&vscript_value)\n  ()\n"
+  assert! \-> (program_of "  \n").contains "  vscript_prelude::begin ()\n  vscript_value = ()\n"
+  assert! \-> (program_of "n = 2").contains "  n = 2\n  vscript_value = ()\n"
+  assert! \-> (program_of "loop\n  break").contains "    break\n  vscript_value = ()\n"
+
+test "statements are told from expressions"
+  assert! \-> is_statement "x = 1"
+  assert! \-> is_statement "x := x + 1"
+  assert! \-> is_statement "mut v = Vec::new ()"
+  assert! \-> is_statement "| a = b"
+  assert! \-> is_statement "-- a note"
+  assert! \-> is_statement "y ="
+  assert! \-> !is_statement "a == b"
+  assert! \-> !is_statement "a <= b && c != d"
+  assert! \-> !is_statement "emit \"x = 1\""
+  assert! \-> !is_statement "top 3 (tally files)"
+
+test "a place in the program is a place in the script, or none"
+  assert_eq! \-> script_place (HEADER + 1) 5 \-> Some (1, 3)
+  assert_eq! \-> script_place (HEADER + 3) 9 \-> Some (3, 7)
+  assert_eq! \-> script_place 2 1 \-> None
+  assert_eq! \-> script_place (HEADER + 1) 1 \-> Some (1, 1)
+
+test "the session's files, and a name that changes with them"
+  files = session_files ()
+  assert_eq! \-> files.len () \-> 10
+  assert! \-> files.iter ().any (\f -> f.0 == "prelude/api.rs" && f.1.contains "pub fn read")
+  name = session_name "0.1.0" (&files)
+  assert! \-> name.starts_with "0.1.0-"
+  assert_eq! \-> name.len () \-> 18
+  mut other = files.clone ()
+  other[0].1.push 'x'
+  assert! \-> session_name "0.1.0" (&other) != name
+  assert! \-> REFERENCE.contains "search"

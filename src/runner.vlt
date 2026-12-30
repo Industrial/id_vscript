@@ -1,0 +1,413 @@
+-- Running a script: the session made ready, the script written into a
+-- program over the prelude, transpiled, built (incrementally, in the warm
+-- session), started, served, and its output returned, capped.
+--
+-- While the script runs, every line it prints is output and every request it
+-- makes is decided (`broker.vlt`) and answered here; the script itself is
+-- confined (`prelude/sandbox.vlt`) and can reach nothing else.
+
+import std::sync::{Arc, Mutex, PoisonError}
+
+import id_effect::{Effect, Never, Schedule, fail, succeed}
+
+import crate::broker::{Decision, decide, guard_payload, guard_verdict}
+import crate::diag::{listed, rustc_errors, stopped}
+import crate::ports::{Build, Built, Call, Child, Emitted, Finished, Host, Launch}
+import crate::prelude::api::PANIC_MARK
+import crate::prelude::wire::{Reply, Request, parse_request, refused, reply_line}
+import crate::program::{program_of, session_files}
+
+-- Where a run happens: the session directory, where spills go, the directory
+-- the tools run in, the output cap in bytes, and whether cargo may go online.
+@derive Debug Clone PartialEq Eq
+pub data Settings
+  pub dir    String
+  pub spill  String
+  pub cwd    String
+  pub cap    usize
+  pub online bool
+
+-- What a run says, and whether it failed (an error for the agent to fix).
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  pub text   String
+  pub failed bool
+
+-- The output cap: about 2,000 tokens.
+pub const CAP : usize = 8000
+
+ok_outcome : String -> Outcome
+ok_outcome text = Outcome {
+  text,
+  failed = false,
+}
+
+failure : String -> Outcome
+failure text = Outcome {
+  text,
+  failed = true,
+}
+
+-- The text cut at the last line end within `cap` bytes, and the rest.
+pub cut : &str -> usize -> (String, String)
+cut text cap =
+  | text.len () <= cap = (text.to_string (), String::new ())
+  | _                  =
+    mut at = cap
+    loop
+      | at == 0 || text.is_char_boundary at =
+        break
+      at -= 1
+    line_end = (text[0..at].rfind '\n').map_or 0 (\i -> i + 1)
+    end =
+      | line_end == 0 = at
+      | _             = line_end
+    (text[0..end].to_string (), text[end..text.len ()].to_string ())
+
+-- Lines joined, the empty ones of `parts` left out.
+joined : &[String] -> String
+joined parts = ((parts.iter ().filter (\p -> !p.is_empty ())).cloned ().collect () : Vec String).join "\n"
+
+-- What the script's stderr ended with, for an exit that was not a stop.
+pub tail_of : &str -> String
+tail_of stderr =
+  last = (stderr.lines ().filter (\l -> !l.trim ().is_empty ())).collect () : Vec &str
+  n = last.len ()
+  shown = (last[n.saturating_sub 3..n].iter ().map (\l -> l.trim ())).collect () : Vec &str
+  shown.join " | "
+
+-- The last line of a run that did not end well, if it did not.
+pub ending : &Finished -> &str -> Option String
+ending f map =
+  | stopped (&f.stderr) map PANIC_MARK is Some why = Some "vscript: {why}"
+  | f.code == 0                                   = None
+  | f.code == 128 + 24 || f.code == 128 + 9        = Some "vscript: the script was killed after its CPU time limit (exit {f.code})"
+  | _                                             =
+    t = tail_of (&f.stderr)
+    | t.is_empty () = Some "vscript: the script exited {f.code}"
+    | _             = Some "vscript: the script exited {f.code}: {t}"
+
+-- One request answered: run what it decides, after the guard for a shell
+-- command, or refuse it.
+pub answer : Host -> String -> Request -> Effect Reply Never
+answer host cwd r =
+  d = decide (&r)
+  | d is Decision::Run program args =
+    host.inner.tool $ Call {
+      program,
+      args,
+      input = None,
+      cwd,
+    }
+  | d is Decision::Guard command    =
+    check = Call {
+      program = "vctx".to_string (),
+      args = ["hook".to_string (), "pre-tool-use".to_string ()].to_vec (),
+      input = Some (guard_payload (&command)),
+      cwd = cwd.clone (),
+    }
+    h = host.clone ()
+    (host.inner.tool check).flat_map (move \g -> guarded h cwd command g)
+  | d is Decision::Refuse why       = succeed (refused why)
+
+guarded : Host -> String -> String -> Reply -> Effect Reply Never
+guarded host cwd command g =
+  | guard_verdict g.code (&g.out) is Some why = succeed (refused "refused by the credential guard: {why}")
+  | _                                         = host.inner.tool $ Call {
+    program = "vrun".to_string (),
+    args = ["-c".to_string (), command].to_vec (),
+    input = None,
+    cwd,
+  }
+
+-- What the serving loop keeps: the output so far.
+pub data Shared
+  out (Mutex (Vec String))
+
+kept : &Shared -> Vec String
+kept s = std::mem::take (&mut *s.out.lock ().unwrap_or_else PoisonError::into_inner)
+
+-- One line from the script: a request answered, or output kept. False at
+-- the end of its output.
+handled : Host -> String -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Option String -> Effect bool Never
+handled host cwd child shared got =
+  | got is Some line =
+    | parse_request (&line) is Some r =
+      c = child.clone ()
+      (answer host cwd r).flat_map (move \reply -> (c.send (reply_line (&reply))).map (\_ -> true))
+    | _                               =
+      (shared.out.lock ().unwrap_or_else PoisonError::into_inner).push line
+      succeed true
+  | _                = succeed false
+
+step : Host -> String -> Arc (dyn Child + Send + Sync) -> Arc Shared -> Effect bool Never
+step host cwd child shared =
+  c = child.clone ()
+  (child.next ()).flat_map (move \got -> handled host cwd c shared got)
+
+-- The script served until its output ends, then waited for.
+pub served : Host -> String -> Arc (dyn Child + Send + Sync) -> Effect (Vec String, Finished) Never
+served host cwd child =
+  shared = Arc::new Shared {
+    out = Mutex::new (Vec::new ()),
+  }
+  s = shared.clone ()
+  c = child.clone ()
+  looped = Effect::repeat (move \-> step (host.clone ()) (cwd.clone ()) (child.clone ()) (shared.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+  looped.flat_map (move \_ -> (c.wait ()).map (move \f -> (kept (&s), f)))
+
+-- The compiled script: its binary, its run directory, the program and the
+-- map from the binary's lines to the program's.
+@derive Debug Clone PartialEq Eq
+pub data Compiled
+  pub binary  String
+  pub run     String
+  pub program String
+  pub map     String
+
+does_not_compile : String -> String
+does_not_compile found = "vscript: the script does not compile\n{found}"
+
+-- The session ready, the script transpiled and built.
+pub compiled : Host -> Settings -> String -> Effect Compiled String
+compiled host s script =
+  program = program_of (&script)
+  h = host.clone ()
+  dir = s.dir.clone ()
+  ready = host.inner.prepare (s.dir.clone ()) (session_files ())
+  ready.flat_map (move \_ -> (h.inner.scratch dir).flat_map (move \run -> transpiled h s run program))
+
+transpiled : Host -> Settings -> String -> String -> Effect Compiled String
+transpiled host s run program =
+  vlt = "{run}/script.vlt"
+  h = host.clone ()
+  shown = program.clone ()
+  written = host.inner.write (vlt.clone ()) (program.clone ())
+  written.flat_map (move \_ -> ((h.inner.transpile vlt).map_err (move \found -> does_not_compile (listed (&shown) (&found)))).flat_map (move \e -> linked h s run program e))
+
+linked : Host -> Settings -> String -> String -> Emitted -> Effect Compiled String
+linked host s run program e =
+  b = Build {
+    dir = s.dir.clone (),
+    generated = e.generated.clone (),
+    run = run.clone (),
+    offline = !s.online,
+  }
+  map = e.map
+  (host.inner.build b).flat_map (move \built -> checked built run program map)
+
+checked : Built -> String -> String -> String -> Effect Compiled String
+checked built run program map =
+  | built.ok = succeed Compiled {
+    binary = built.binary,
+    run,
+    program,
+    map,
+  }
+  | _        = fail (does_not_compile (rustc_errors (&built.stderr) (&map) (&program)))
+
+-- The script started, served, and its run directory removed.
+executed : Host -> Settings -> Compiled -> Effect Outcome String
+executed host s c =
+  launch = Launch {
+    binary = c.binary.clone (),
+    run = c.run.clone (),
+  }
+  h = host.clone ()
+  cwd = s.cwd.clone ()
+  (host.inner.spawn launch).flat_map (move \child -> ((served (h.clone ()) cwd child).widen ()).flat_map (move \done -> reported h s c done))
+
+reported : Host -> Settings -> Compiled -> (Vec String, Finished) -> Effect Outcome String
+reported host s c done =
+  body = done.0.join "\n"
+  last = ending (&done.1) (&c.map)
+  h = host.clone ()
+  ((host.inner.clean c.run).widen ()).flat_map (move \_ -> capped h s body last)
+
+-- The output within the cap; past it, the whole of it in a spill file.
+capped : Host -> Settings -> String -> Option String -> Effect Outcome String
+capped host s body last =
+  failed = last.is_some ()
+  end = last.unwrap_or_default ()
+  (head, rest) = cut (&body) s.cap
+  | rest.is_empty () = succeed Outcome {
+    text = joined (&[head, end]),
+    failed,
+  }
+  | _                =
+    more = rest.len ()
+    (host.inner.spill s.spill body).map (move \path -> Outcome {
+      text = joined (&[head, "[vscript: {more} more bytes in {path}]", end]),
+      failed,
+    })
+
+-- A script run, start to end. Every failure is an outcome to show.
+pub run_script : Host -> Settings -> String -> Effect Outcome Never
+run_script host s script =
+  h = host.clone ()
+  s2 = s.clone ()
+  ((compiled host s script).flat_map (move \c -> executed h s2 c)).catch (\why -> succeed (failure why))
+
+-- The session built once with an empty script, so the next script is warm.
+pub warm : Host -> Settings -> Effect Outcome Never
+warm host s =
+  dir = s.dir.clone ()
+  online = Settings {
+    online = true,
+    ...s
+  }
+  h = host.clone ()
+  ((compiled host online (String::new ())).flat_map (move \c -> ((h.inner.clean c.run).widen ()).map (move \_ -> ok_outcome "vscript: warm in {dir}"))).catch (\why -> succeed (failure why))
+
+@cfg test
+import crate::fake::{Plan, entries, host_of, reply}
+
+@cfg test
+settings : Settings
+settings = Settings {
+  dir = "/c/s".to_string (),
+  spill = "/c/spill".to_string (),
+  cwd = "/w".to_string (),
+  cap = CAP,
+  online = false,
+}
+
+@cfg test
+ran : Plan -> &str -> (Outcome, Vec String)
+ran plan script =
+  (host, log) = host_of plan
+  out = (run_script host (settings ()) (script.to_string ())).block_on ()
+  | out.into_result () is Ok o = (o, entries (&log))
+  | _                          = (failure ("did not finish".to_string ()), entries (&log))
+
+@cfg test
+lines_of : &[&str] -> Vec String
+lines_of xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
+
+test "a script's output and its requests' replies"
+  req = crate::prelude::wire::request_line (&crate::prelude::wire::request "git" (&["status"]))
+  plan = Plan {
+    lines = [req, "hello".to_string ()].to_vec (),
+    replies = [("git".to_string (), reply 0 "## main")].to_vec (),
+    ...Plan::default ()
+  }
+  (o, log) = ran plan "emit \"hello\""
+  assert_eq! \-> o \-> ok_outcome ("hello".to_string ())
+  assert! \-> log.contains (&"tool git status".to_string ()) \-> "{log:?}"
+  assert! \-> log.iter ().any (\l -> l.starts_with "send {{\"code\":0") \-> "{log:?}"
+  assert! \-> log.contains (&"build /c/s offline=true".to_string ())
+  assert! \-> log.contains (&"clean /c/s/runs/1".to_string ())
+
+test "a refused request is answered, not run"
+  req = crate::prelude::wire::request_line (&crate::prelude::wire::request "git" (&["push"]))
+  plan = Plan {
+    lines = [req].to_vec (),
+    ...Plan::default ()
+  }
+  (_o, log) = ran plan "x"
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "tool git")) \-> "{log:?}"
+  assert! \-> log.iter ().any (\l -> l.contains "not read-only") \-> "{log:?}"
+
+test "a shell command runs after the guard allows it, and not when it denies"
+  req = crate::prelude::wire::request_line (&crate::prelude::wire::request "vrun" (&["-c", "ls"]))
+  allowed = Plan {
+    lines = [req.clone ()].to_vec (),
+    replies = [("vctx".to_string (), reply 0 ""), ("vrun".to_string (), reply 0 "a")].to_vec (),
+    ...Plan::default ()
+  }
+  (_o, log) = ran allowed "x"
+  assert! \-> log.contains (&"tool vrun -c ls".to_string ()) \-> "{log:?}"
+  deny = "{{\"hookSpecificOutput\":{{\"permissionDecisionReason\":\"a key\"}}}}"
+  denied = Plan {
+    lines = [req].to_vec (),
+    replies = [("vctx".to_string (), reply 0 (&deny))].to_vec (),
+    ...Plan::default ()
+  }
+  (_o2, log2) = ran denied "x"
+  assert! \-> !(log2.contains (&"tool vrun -c ls".to_string ())) \-> "{log2:?}"
+  assert! \-> log2.iter ().any (\l -> l.contains "refused by the credential guard: a key") \-> "{log2:?}"
+
+test "a script that does not transpile or build says where"
+  (o, _l) = ran (Plan {
+    no_compile = true,
+    ...Plan::default ()
+  }) "x ="
+  assert! \-> o.failed
+  assert! \-> o.text.starts_with "vscript: the script does not compile\nprelude: error[VLT0102]: expected an expression" \-> "{o.text}"
+  (o2, _l2) = ran (Plan {
+    no_build = true,
+    ...Plan::default ()
+  }) "x"
+  assert! \-> o2.failed
+  assert! \-> o2.text.contains "cannot find value" \-> "{o2.text}"
+
+test "a stop, an exit and a CPU kill end the output"
+  stop = Plan {
+    lines = lines_of (&["partial"]),
+    finished = Some Finished {
+      code = 101,
+      stderr = "{PANIC_MARK}0:0 git show: exit 128".to_string (),
+    },
+    ...Plan::default ()
+  }
+  (o, _l) = ran stop "x"
+  assert_eq! \-> o \-> failure ("partial\nvscript: stopped at the prelude: git show: exit 128".to_string ())
+  (o2, _l2) = ran (Plan {
+    finished = Some Finished {
+      code = 3,
+      stderr = "a\nb\n".to_string (),
+    },
+    ...Plan::default ()
+  }) "x"
+  assert_eq! \-> o2.text \-> "vscript: the script exited 3: a | b"
+  (o3, _l3) = ran (Plan {
+    finished = Some Finished {
+      code = 152,
+      stderr = String::new (),
+    },
+    ...Plan::default ()
+  }) "x"
+  assert! \-> o3.text.contains "CPU time limit"
+  assert_eq! \-> ending (&Finished {
+    code = 1,
+    stderr = String::new (),
+  }) "" \-> Some ("vscript: the script exited 1".to_string ())
+
+test "output over the cap spills, and a failed spill is said"
+  big = ((0..2000).map (\i -> "line {i}")).collect () : Vec String
+  (o, log) = ran (Plan {
+    lines = big.clone (),
+    ...Plan::default ()
+  }) "x"
+  assert! \-> o.text.len () < CAP + 100
+  assert! \-> o.text.ends_with "more bytes in /c/spill/1.txt]" \-> "{o.text}"
+  assert! \-> log.iter ().any (\l -> l.starts_with "spill ")
+  (o2, _l2) = ran (Plan {
+    lines = big,
+    no_spill = true,
+    ...Plan::default ()
+  }) "x"
+  assert_eq! \-> o2 \-> failure ("disk full".to_string ())
+
+test "cut keeps whole lines and whole characters"
+  assert_eq! \-> cut "ab\ncd\nef" 7 \-> ("ab\ncd\n".to_string (), "ef".to_string ())
+  assert_eq! \-> cut "abcdef" 3 \-> ("abc".to_string (), "def".to_string ())
+  assert_eq! \-> cut "é" 1 \-> (String::new (), "é".to_string ())
+  assert_eq! \-> cut "ab" 5 \-> ("ab".to_string (), String::new ())
+
+test "warm builds online, and a failed session is said"
+  (host, log) = host_of (Plan::default ())
+  w = ((warm host (settings ())).block_on ()).into_result ()
+  assert_eq! \-> w.map (\o -> o.text) \-> Ok ("vscript: warm in /c/s".to_string ())
+  assert! \-> (entries (&log)).contains (&"build /c/s offline=false".to_string ())
+  (bad, _l) = host_of (Plan {
+    no_prepare = true,
+    ...Plan::default ()
+  })
+  w2 = ((warm bad (settings ())).block_on ()).into_result ()
+  assert_eq! \-> w2.map (\o -> o.failed) \-> Ok true
+  (o, _l2) = ran (Plan {
+    no_spawn = true,
+    ...Plan::default ()
+  }) "x"
+  assert_eq! \-> o \-> failure ("cannot start the script".to_string ())

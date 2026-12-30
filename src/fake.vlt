@@ -1,0 +1,196 @@
+-- In-memory capabilities for the tests: a machine whose compiler, cargo,
+-- tools and script process are canned, and that records what it was asked.
+-- Everything here is `@cfg test`.
+
+@cfg test
+import std::collections::VecDeque
+
+@cfg test
+import std::sync::{Arc, Mutex, PoisonError}
+
+@cfg test
+import id_effect::{Effect, Never, fail, succeed, sync}
+
+@cfg test
+import voltaic_diag::{Diagnostic, DiagnosticCode, Severity}
+
+@cfg test
+import crate::cli::Source
+@cfg test
+import crate::ports::{Build, Built, Call, Child, Emitted, Finished, Host, Launch, Machine}
+@cfg test
+import crate::prelude::wire::Reply
+
+-- What a fake machine does: what the script prints and how it ends, the
+-- tools' replies by program, and the failures to stage.
+@cfg test
+@derive Clone Default
+pub data Plan
+  pub lines       (Vec String)
+  pub finished    (Option Finished)
+  pub replies     (Vec (String, Reply))
+  pub no_compile  bool
+  pub no_build    bool
+  pub no_spawn    bool
+  pub no_spill    bool
+  pub no_prepare  bool
+  pub input       String
+  pub stdin       (Vec String)
+
+-- What it was asked: every call, as one line each.
+@cfg test
+@derive Clone Default
+pub data Log
+  pub seen (Arc (Mutex (Vec String)))
+
+@cfg test
+pub noted : &Log -> String -> ()
+noted log entry =
+  (log.seen.lock ().unwrap_or_else PoisonError::into_inner).push entry
+  ()
+
+@cfg test
+pub entries : &Log -> Vec String
+entries log = (log.seen.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+
+@cfg test
+pub data FakeMachine
+  plan  Plan
+  log   Log
+  stdin (Arc (Mutex (VecDeque String)))
+
+@cfg test
+pub data FakeChild
+  lines (Arc (Mutex (VecDeque String)))
+  end   Finished
+  log   Log
+
+@cfg test
+instance Child FakeChild
+  next : &Self -> Effect (Option String) Never
+  next it =
+    kept = Arc::clone $ &it.lines
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+
+  send : &Self -> String -> Effect () Never
+  send it line =
+    log = it.log.clone ()
+    sync $ move \-> noted (&log) "send {line}"
+
+  wait : &Self -> Effect Finished Never
+  wait it = succeed (it.end.clone ())
+
+@cfg test
+diagnostic : String -> Diagnostic
+diagnostic message = Diagnostic {
+  code = DiagnosticCode::Foreign ("VLT0102".to_string ()),
+  severity = Severity::Error,
+  message,
+  span = (0, 0),
+  related = Vec::new (),
+  notes = Vec::new (),
+  help = None,
+  path = String::new (),
+  source = String::new (),
+}
+
+@cfg test
+instance Machine FakeMachine
+  prepare : &Self -> String -> Vec (String, String) -> Effect () String
+  prepare it dir files =
+    noted (&it.log) "prepare {dir} {files.len ()}"
+    | it.plan.no_prepare = fail "cannot write {dir}"
+    | _                  = succeed (())
+
+  write : &Self -> String -> String -> Effect () String
+  write it path _text =
+    noted (&it.log) "write {path}"
+    succeed (())
+
+  transpile : &Self -> String -> Effect Emitted (Vec Diagnostic)
+  transpile it path =
+    noted (&it.log) "transpile {path}"
+    | it.plan.no_compile = fail ([diagnostic ("expected an expression".to_string ())].to_vec ())
+    | _                  = succeed Emitted {
+      generated = "fn main() {{}}".to_string (),
+      map = String::new (),
+    }
+
+  scratch : &Self -> String -> Effect String String
+  scratch it dir = succeed "{dir}/runs/1"
+
+  build : &Self -> Build -> Effect Built String
+  build it b =
+    noted (&it.log) "build {b.dir} offline={b.offline}"
+    succeed Built {
+      ok = !it.plan.no_build,
+      stderr = "script.rs:1:1: error[E0425]: cannot find value `x`".to_string (),
+      binary = "{b.run}/script".to_string (),
+    }
+
+  tool : &Self -> Call -> Effect Reply Never
+  tool it c =
+    joined = c.args.join " "
+    noted (&it.log) "tool {c.program} {joined}"
+    found = ((it.plan.replies.iter ().find (\p -> p.0 == c.program)).map (\p -> p.1.clone ())).unwrap_or (crate::prelude::wire::refused ("no fake".to_string ()))
+    succeed found
+
+  spawn : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
+  spawn it l =
+    noted (&it.log) "spawn {l.binary}"
+    | it.plan.no_spawn = fail ("cannot start the script".to_string ())
+    | _                =
+      child = FakeChild {
+        lines = Arc::new $ Mutex::new (it.plan.lines.iter ().cloned ().collect ()),
+        end = (it.plan.finished.clone ()).unwrap_or (Finished {
+          code = 0,
+          stderr = String::new (),
+        }),
+        log = it.log.clone (),
+      }
+      shared : Arc (dyn Child + Send + Sync) = Arc::new child
+      succeed shared
+
+  clean : &Self -> String -> Effect () Never
+  clean it path =
+    noted (&it.log) "clean {path}"
+    succeed (())
+
+  spill : &Self -> String -> String -> Effect String String
+  spill it dir text =
+    noted (&it.log) "spill {text.len ()}"
+    | it.plan.no_spill = fail ("disk full".to_string ())
+    | _                = succeed "{dir}/1.txt"
+
+  input : &Self -> Source -> Effect String String
+  input it source =
+    | source is Source::File f = fail "cannot read {f}"
+    | _                        = succeed (it.plan.input.clone ())
+
+  line : &Self -> Effect (Option String) Never
+  line it =
+    kept = Arc::clone $ &it.stdin
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+
+-- A host on a fake machine, and its log.
+@cfg test
+pub host_of : Plan -> (Host, Log)
+host_of plan =
+  log = Log::default ()
+  stdin = Arc::new $ Mutex::new (plan.stdin.iter ().cloned ().collect ())
+  machine = FakeMachine {
+    plan,
+    log = log.clone (),
+    stdin,
+  }
+  (Host {
+    inner = Arc::new machine,
+  }, log)
+
+@cfg test
+pub reply : i32 -> &str -> Reply
+reply code out = Reply {
+  code,
+  out = out.to_string (),
+  err = String::new (),
+}

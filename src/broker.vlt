@@ -1,0 +1,118 @@
+-- Which requests a script may make, and what each one runs (pure). A script
+-- reaches the machine only through these: vctx (whose policy decides what is
+-- read), read-only git and gh, and vrun for a shell command, which vctx's
+-- credential guard checks first, as it checks an agent's Bash.
+
+import crate::prelude::wire::Request
+
+-- What a request becomes: a program to run with its arguments, a shell
+-- command to check before it runs, or a refusal.
+@derive Debug Clone PartialEq Eq
+pub data Decision
+  = Run String (Vec String)
+  | Guard String
+  | Refuse String
+
+pub const VCTX : [&str; 9] = ["read", "search", "glob", "tree", "symbols", "uses", "deps", "impact", "index"]
+
+pub const GIT : [&str; 12] = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "grep", "shortlog", "describe", "merge-base", "cat-file"]
+
+-- gh's read-only commands, as `group verb`; `api` is allowed without a
+-- method, fields or input (so only GET).
+pub const GH : [&str; 11] = ["issue view", "issue list", "pr view", "pr list", "pr diff", "pr checks", "run view", "run list", "repo view", "search issues", "search prs"]
+
+-- Flags that would write a file or run a program, whatever the subcommand.
+pub const WRITING : [&str; 4] = ["--output", "--exec", "--upload-pack", "--ext-diff"]
+
+pub const GH_WRITING : [&str; 8] = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "--hostname"]
+
+flagged : &[String] -> &[&str] -> Option String
+flagged args flags = ((args.iter ().find (\a -> flags.iter ().any (\f -> a.as_str () == *f || a.starts_with (&"{f}=")))).cloned ())
+
+first_of : &[String] -> String
+first_of args = (args.first ()).cloned ().unwrap_or_default ()
+
+pub decide : &Request -> Decision
+decide r =
+  first = first_of (&r.args)
+  joined = r.args.join " "
+  | r.tool == "vctx" =
+    | VCTX.contains (&first.as_str ()) = Decision::Run ("vctx".to_string ()) (r.args.clone ())
+    | _                                = Decision::Refuse "vctx {first} is not a script's to run"
+  | r.tool == "git"  =
+    | !GIT.contains (&first.as_str ())             = Decision::Refuse "git {first} is not read-only"
+    | flagged (&r.args) (&WRITING) is Some flag    = Decision::Refuse "git {flag} is refused: it writes or runs"
+    | _                                            = Decision::Run ("git".to_string ()) (r.args.clone ())
+  | r.tool == "gh"   = gh_decision (&r.args) (&joined)
+  | r.tool == "vrun" =
+    | r.args.len () == 2 && first == "-c" = Decision::Guard (r.args[1].clone ())
+    | _                                   = Decision::Refuse ("vrun takes -c COMMAND".to_string ())
+  | _                = Decision::Refuse "no tool named {r.tool}"
+
+gh_decision : &[String] -> &str -> Decision
+gh_decision args joined =
+  two = ((args.iter ().take 2).cloned ().collect () : Vec String).join " "
+  | first_of args == "api" =
+    | flagged args (&GH_WRITING) is Some flag = Decision::Refuse "gh api {flag} is refused: scripts only read"
+    | _                                       = Decision::Run ("gh".to_string ()) (args.to_vec ())
+  | GH.contains (&two.as_str ()) =
+    | flagged args (&GH_WRITING) is Some flag = Decision::Refuse "gh {flag} is refused: scripts only read"
+    | _                                       = Decision::Run ("gh".to_string ()) (args.to_vec ())
+  | _                            = Decision::Refuse "gh {joined} is not read-only"
+
+-- The PreToolUse payload vctx's guard judges, for a shell command.
+pub guard_payload : &str -> String
+guard_payload command =
+  mut input = serde_json::Map::new ()
+  input.insert ("command".to_string ()) (serde_json::Value::from command)
+  mut m = serde_json::Map::new ()
+  m.insert ("tool_name".to_string ()) (serde_json::Value::from "Bash")
+  m.insert ("tool_input".to_string ()) (serde_json::Value::Object input)
+  (serde_json::Value::Object m).to_string ()
+
+-- The guard's answer: None to go ahead, or why not. A deny is JSON with a
+-- reason; a guard that failed (any exit but 0) refuses too.
+pub guard_verdict : i32 -> &str -> Option String
+guard_verdict code out =
+  parsed = (serde_json::from_str out : Result serde_json::Value serde_json::Error).ok ()
+  reason = parsed.as_ref ().and_then (\v -> ((v.get "hookSpecificOutput").and_then (\h -> h.get "permissionDecisionReason")).and_then (\r -> r.as_str ()))
+  | code != 0 = Some "the credential guard failed (exit {code})"
+  | _         = reason.map (\why -> why.to_string ())
+
+@cfg test
+asked : &str -> &[&str] -> Request
+asked tool args = crate::prelude::wire::request tool args
+
+@cfg test
+runs : Decision -> bool
+runs d = matches!(d, Decision::Run(_, _))
+
+test "vctx's read tools run; others do not"
+  assert! \-> runs (decide (&asked "vctx" (&["search", "x", "."])))
+  assert_eq! \-> decide (&asked "vctx" (&["hook", "pre-tool-use"])) \-> Decision::Refuse ("vctx hook is not a script's to run".to_string ())
+
+test "git is read-only"
+  assert! \-> runs (decide (&asked "git" (&["log", "-n", "3"])))
+  assert! \-> !(runs (decide (&asked "git" (&["push"]))))
+  assert_eq! \-> decide (&asked "git" (&["diff", "--output=/tmp/x"])) \-> Decision::Refuse ("git --output=/tmp/x is refused: it writes or runs".to_string ())
+  assert! \-> !(runs (decide (&asked "git" (&[]))))
+
+test "gh reads only"
+  assert! \-> runs (decide (&asked "gh" (&["issue", "view", "3"])))
+  assert! \-> runs (decide (&asked "gh" (&["api", "repos/a/b"])))
+  assert! \-> !(runs (decide (&asked "gh" (&["api", "repos/a/b", "-X", "DELETE"]))))
+  assert! \-> !(runs (decide (&asked "gh" (&["pr", "view", "-F", "x"]))))
+  assert_eq! \-> decide (&asked "gh" (&["pr", "merge", "3"])) \-> Decision::Refuse ("gh pr merge 3 is not read-only".to_string ())
+
+test "a shell command is guarded first; unknown tools are refused"
+  assert_eq! \-> decide (&asked "vrun" (&["-c", "ls"])) \-> Decision::Guard ("ls".to_string ())
+  assert! \-> !(runs (decide (&asked "vrun" (&["--", "ls"]))))
+  assert_eq! \-> decide (&asked "curl" (&[])) \-> Decision::Refuse ("no tool named curl".to_string ())
+
+test "the guard's payload and verdict"
+  p = guard_payload "ls src"
+  assert! \-> p.contains "\"tool_name\":\"Bash\"" && p.contains "\"command\":\"ls src\""
+  assert_eq! \-> guard_verdict 0 "" \-> None
+  deny = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no keys\"}}}}"
+  assert_eq! \-> guard_verdict 0 (&deny) \-> Some ("no keys".to_string ())
+  assert_eq! \-> guard_verdict 2 "" \-> Some ("the credential guard failed (exit 2)".to_string ())
