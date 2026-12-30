@@ -50,17 +50,21 @@ pub data Call
   pub input   (Option String)
   pub cwd     String
 
--- The compiled script, started: its binary and run directory.
+-- The compiled script, started: its binary, its run directory, and how long
+-- it may run, in seconds of wall-clock time.
 @derive Debug Clone PartialEq Eq
 pub data Launch
   pub binary String
-  pub run    String
+  pub run     String
+  pub seconds u64
 
--- How the script ended: its exit code (128 + N for a signal) and its stderr.
+-- How the script ended: its exit code (128 + N for a signal), its stderr,
+-- and whether it was stopped for running past its wall-clock limit.
 @derive Debug Clone PartialEq Eq
 pub data Finished
   pub code   i32
   pub stderr String
+  pub late   bool
 
 -- The script while it runs: its output lines and requests, and the replies.
 pub class Child

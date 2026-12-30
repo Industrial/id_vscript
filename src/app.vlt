@@ -158,6 +158,7 @@ ran_with plan args =
     cwd = "/w".to_string (),
     cap = crate::runner::CAP,
     online = false,
+    timeout = crate::runner::TIMEOUT,
   }
   layer = Layer::succeed $ env printed warned status
   _exit = run_test $ (program host s ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer

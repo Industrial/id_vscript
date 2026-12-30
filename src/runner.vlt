@@ -18,7 +18,8 @@ import crate::prelude::wire::{Reply, Request, parse_request, refused, reply_line
 import crate::program::{program_of, session_files}
 
 -- Where a run happens: the session directory, where spills go, the directory
--- the tools run in, the output cap in bytes, and whether cargo may go online.
+-- the tools run in, the output cap in bytes, whether cargo may go online,
+-- and the script's wall-clock limit in seconds.
 @derive Debug Clone PartialEq Eq
 pub data Settings
   pub dir    String
@@ -26,12 +27,16 @@ pub data Settings
   pub cwd    String
   pub cap    usize
   pub online bool
+  pub timeout u64
 
 -- What a run says, and whether it failed (an error for the agent to fix).
 @derive Debug Clone PartialEq Eq
 pub data Outcome
   pub text   String
   pub failed bool
+
+-- The wall-clock limit when VSCRIPT_TIMEOUT does not set one, in seconds.
+pub const TIMEOUT : u64 = 30
 
 -- The output cap: about 2,000 tokens.
 pub const CAP : usize = 8000
@@ -80,6 +85,7 @@ tail_of stderr =
 pub ending : &Finished -> &str -> Option String
 ending f map =
   | stopped (&f.stderr) map PANIC_MARK is Some why = Some "vscript: {why}"
+  | f.late                                        = Some "vscript: the script was stopped after its wall-clock limit (VSCRIPT_TIMEOUT, default {TIMEOUT} s); its output so far is above"
   | f.code == 0                                   = None
   | f.code == 128 + 24 || f.code == 128 + 9        = Some "vscript: the script was killed after its CPU time limit (exit {f.code})"
   | _                                             =
@@ -212,6 +218,7 @@ executed host s c =
   launch = Launch {
     binary = c.binary.clone (),
     run = c.run.clone (),
+    seconds = s.timeout,
   }
   h = host.clone ()
   cwd = s.cwd.clone ()
@@ -270,6 +277,7 @@ settings = Settings {
   cwd = "/w".to_string (),
   cap = CAP,
   online = false,
+  timeout = TIMEOUT,
 }
 
 @cfg test
@@ -347,6 +355,7 @@ test "a stop, an exit and a CPU kill end the output"
     finished = Some Finished {
       code = 101,
       stderr = "{PANIC_MARK}0:0 git show: exit 128".to_string (),
+      late = false,
     },
     ...Plan::default ()
   }
@@ -356,6 +365,7 @@ test "a stop, an exit and a CPU kill end the output"
     finished = Some Finished {
       code = 3,
       stderr = "a\nb\n".to_string (),
+      late = false,
     },
     ...Plan::default ()
   }) "x"
@@ -364,6 +374,7 @@ test "a stop, an exit and a CPU kill end the output"
     finished = Some Finished {
       code = 152,
       stderr = String::new (),
+      late = false,
     },
     ...Plan::default ()
   }) "x"
@@ -371,6 +382,7 @@ test "a stop, an exit and a CPU kill end the output"
   assert_eq! \-> ending (&Finished {
     code = 1,
     stderr = String::new (),
+    late = false,
   }) "" \-> Some ("vscript: the script exited 1".to_string ())
 
 test "output over the cap spills, and a failed spill is said"
@@ -411,3 +423,18 @@ test "warm builds online, and a failed session is said"
     ...Plan::default ()
   }) "x"
   assert_eq! \-> o \-> failure ("cannot start the script".to_string ())
+
+test "a script stopped at its wall-clock limit keeps what it printed"
+  late = Plan {
+    lines = lines_of (&["one", "two"]),
+    finished = Some Finished {
+      code = 137,
+      stderr = String::new (),
+      late = true,
+    },
+    ...Plan::default ()
+  }
+  (o, log) = ran late "x"
+  assert! \-> o.failed
+  assert! \-> o.text.starts_with "one\ntwo\nvscript: the script was stopped after its wall-clock limit" \-> "{o.text}"
+  assert! \-> log.contains (&"spawn /c/s/runs/1/script 30s".to_string ()) \-> "{log:?}"

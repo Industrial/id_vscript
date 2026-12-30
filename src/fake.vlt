@@ -137,7 +137,7 @@ instance Machine FakeMachine
 
   spawn : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
   spawn it l =
-    noted (&it.log) "spawn {l.binary}"
+    noted (&it.log) "spawn {l.binary} {l.seconds}s"
     | it.plan.no_spawn = fail ("cannot start the script".to_string ())
     | _                =
       child = FakeChild {
@@ -145,6 +145,7 @@ instance Machine FakeMachine
         end = (it.plan.finished.clone ()).unwrap_or (Finished {
           code = 0,
           stderr = String::new (),
+          late = false,
         }),
         log = it.log.clone (),
       }
