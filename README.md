@@ -20,7 +20,20 @@ vscript reference                  # what the run tool's description tells the a
   once (`vscript warm`, or the first script); a script after that is transpiled in-process
   with voltaic-driver and rebuilt incrementally at opt-level 0: about 0.5 s end to end.
 - **The script** is the body of `main`; its last top-level expression is shown last.
-  Voltaic and rustc errors come back at script lines, one line each.
+  Voltaic and rustc errors come back at script lines, one line each, with how to fix the
+  common ones.
+- **Forgiving.** Before it is compiled, a script is forgiven the slips agents make most
+  (`src/forgive.vlt`), each rewrite on its own line so errors keep their lines: `f(a, b)`
+  is `f (a) (b)`; `.map \x -> e` gets its brackets; `.split ("/").next ()` chains on the
+  call, not the argument; `emit git (…)` and `emit xs.len ()` bracket the inner call; Rust
+  closures `|a, b: T| e` become `\a b -> e`; regex escapes (`"\bTODO\s"`) are backslashes;
+  `\"` inside `{…}` is `"`; JSON, `{}`, awk and `${…}` braces are text; gh's `{owner}` and
+  `{repo}` stay for gh; `mut x` bound again in a loop is `x := e`; reserved words used as
+  names (`with`, `type`) are renamed; `= []` is a `Vec`; an untyped `.collect ()` is a
+  `Vec`, and borrowed items collected into a `Vec T` are cloned; a name or field passed to
+  `read`, `emit`, `json` … is borrowed; a list mixing `"x"` and `"{n}"` is all Strings.
+- **Wall-clock limit.** A script that runs past `VSCRIPT_TIMEOUT` seconds (default 30), even
+  blocked without using CPU, is killed; what it printed so far comes back, then the reason.
 - **Tools are brokered.** The script cannot reach the machine: each prelude call is a line on
   its stdout, which vscript decides (`src/broker.vlt`: vctx read tools, read-only git and gh,
   vrun after vctx's credential guard) and answers on its stdin.
@@ -38,8 +51,22 @@ vscript reference                  # what the run tool's description tells the a
 | | |
 |---|---|
 | Cold first run (fresh cache, deps from the local registry) | 7.5 s |
-| Warm run, 3 prelude calls, new script each run, 20 runs | p50 0.53 s, p90 0.54 s |
+| Warm run, 3 prelude calls, new script each run, 20 runs | p50 0.52 s, p90 0.56 s |
 | id_vctx: per-file lines, tests and pub definitions, top 3 (glob + 2 searches + 18 reads) | 0.79 s, one call |
+| First-try compile, 25 agent tasks written cold (`bench/run.sh`), 0.1.0 | 15/25 and 18/25: 66% |
+| The same, with the forgiving pass, hints and the new reference | 24/25 and 25/25 on the final build (193/200, 96.5%, over all 8 runs after the change) |
+
+## The first-try benchmark
+
+`bench/tasks.tsv` holds 25 tasks an agent asks of a repository (counts and searches across
+files, git and gh queries, JSON shaping). `bench/run.sh LABEL REPO` gives each to a fresh
+`claude -p` session whose only context is vscript's MCP server (its instructions and the
+`run` tool's description) and a two-line system prompt: no built-in tools, settings, hooks
+or CLAUDE.md. It keeps the first script each session sends and counts it a first-try compile
+when vscript does not answer "the script does not compile". It spends tokens, so it runs on
+demand, never in CI (at most 2 sessions at once, and only with 16 GB available).
+`bench/recheck.sh LABEL REPO` compiles a run's saved scripts again with another build: free
+and deterministic, for seeing what a change to the prelude or the forgiving pass does.
 
 ## Development
 
