@@ -1,0 +1,25 @@
+vlt-lines	How many .vlt files are under src, and how many lines do they have in total?
+biggest	Which 5 files under src have the most lines? Give each with its line count.
+todos	Find every TODO or FIXME comment in the repository and say how many there are per file.
+tests-per-file	How many `test "` blocks does each .vlt file under src have? Show the top 5.
+commit-kinds	Look at the last 10 commits: list their subjects and say how many are feat:, fix: and chore:.
+churn	Which files changed in the last 5 commits, and in how many of those commits each?
+authors	Who has authored commits in this repository, and how many commits each?
+branch-state	What branch is checked out, and are there any uncommitted or untracked changes?
+issues	List the open GitHub issues of this repository with number and title.
+prs	How many pull requests does this repository have on GitHub (any state), and what are their titles and states?
+cargo-deps	From Cargo.toml, report the crate's name, its version and the names of its [dependencies].
+succeed-calls	Where is `succeed` called under src? Give the number of calls per file, most first.
+repo-json	Using the GitHub API, report this repository's star count, default branch and open issue count as one JSON object.
+imports	Tally the crates imported by `import` lines across src/*.vlt (the first path segment, e.g. id_effect) and show the top 5.
+untested	Which .vlt files under src contain no `test "` block at all?
+workflows	For each workflow file under .github/workflows, give its file name, its line count and the job names it defines.
+start-def	Where is the function `start` defined? Show the 10 lines that begin at its definition.
+readme	How many lines does README.md have, and what are its section headings (lines starting with ##)?
+tags	What are the release tags of this repository, newest first, with the date of each?
+longest-line	Find the longest line in any src/*.vlt file: its file, line number and length.
+runs	List the 5 most recent GitHub Actions runs of this repository with workflow name, status and conclusion.
+last-commit	How many lines were added and removed in total by the most recent commit, and in which files?
+dir-files	Build a JSON object mapping each top-level directory of the repository to the number of files it contains (recursively).
+md-mentions	Which markdown files in the repository mention "vctx" (case-insensitive), and how many times each?
+shell-sizes	Using a shell command, find the 3 largest files under src by size in bytes.
