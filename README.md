@@ -1,64 +1,45 @@
-# id_vtemplate
+# id_vscript
 
-<!-- template:start -->
-The template for `id_v*` repositories: one small tool per repository, written in
-[Voltaic](https://crates.io/crates/voltaic-driver) on
-[id_effect](https://crates.io/crates/id_effect), with a flake, a devenv, CI, a
-coverage gate and a release workflow that publishes to GitHub and crates.io.
-[equilibrium](https://github.com/Industrial/equilibrium) keeps every `id_v*`
-repository on the others' latest releases.
-
-## A new tool from the template
+Code mode for agents. The agent writes one short [Voltaic](https://crates.io/crates/voltaic-driver)
+script that calls vctx, vrun, git and gh as functions; vscript compiles and runs it and returns
+only what the script emits. Ten tool calls and their outputs become one call and a few lines.
 
 ```sh
-export GH_TOKEN=$(gh auth token --user Industrial)
-gh repo create Industrial/id_vfoo --template Industrial/id_vtemplate --public --clone
-cd id_vfoo
-bin/rename vfoo "What vfoo does, in one sentence"   # id_vtemplate/vtemplate -> id_vfoo/vfoo
-devenv test && devenv shell -- coverage             # green before the first push
-git commit -am "feat: id_vfoo from the id_v* template" && git push
-bin/onboard Industrial/id_vfoo                      # settings, topic, the main ruleset
-cd ~/.dotfiles && bin/with-devenv bin/secret-to-github crates-io-token CARGO_REGISTRY_TOKEN Industrial/id_vfoo
+vscript warm                       # build the prelude once (about 8 s, cold)
+vscript -e 'top 3 (per_file (&search "TODO" "src"))'
+vscript run script.vlt             # or - for stdin
+vscript mcp                        # MCP server on stdio, one tool: run
+vscript reference                  # what the run tool's description tells the agent
 ```
 
-Then replace the greeting with the tool, keeping the shape: pure decisions in
-their own `.vlt` files, every effect behind a capability in `ports.vlt`, the real
-capabilities only in `live.vlt`, and the program tested on in-memory ones. Add the
-repository to `features.nix.equilibrium.repos` in nixos-dotfiles, and tag `v0.1.0`
-once CI on main is green.
+## How it works
 
-A template carries files only: GitHub settings, rulesets and secrets are not
-copied, which is what `bin/onboard` (idempotent) and the secret step are for.
+- **Warm session.** `$VSCRIPT_CACHE` (default `$XDG_CACHE_HOME/vscript`) holds one Cargo
+  session per prelude version: the prelude crate (`prelude/*.vlt`, as the Rust Voltaic made
+  of it, embedded in the binary) and a binary crate for the script. The dependencies build
+  once (`vscript warm`, or the first script); a script after that is transpiled in-process
+  with voltaic-driver and rebuilt incrementally at opt-level 0: about 0.5 s end to end.
+- **The script** is the body of `main`; its last top-level expression is shown last.
+  Voltaic and rustc errors come back at script lines, one line each.
+- **Tools are brokered.** The script cannot reach the machine: each prelude call is a line on
+  its stdout, which vscript decides (`src/broker.vlt`: vctx read tools, read-only git and gh,
+  vrun after vctx's credential guard) and answers on its stdin.
+- **Sandbox.** The script's first act is to confine itself (`prelude/sandbox.vlt`): Landlock
+  with read access to the system roots only (Nix store, /usr, /lib, /bin; no home, no /proc),
+  writes only to its scratch directory, TCP refused, abstract sockets and signals scoped;
+  seccomp refuses `socket`. No environment, CPU limit 60 s. A machine without Landlock is
+  refused, not run open. Files in /etc that link into the Nix store are readable, as the
+  store is.
+- **Output** is capped at 8,000 bytes; the whole of it goes to a private file named in the
+  last line.
 
-## What is in it
+## Measurements (drakkar, 2026-12-30)
 
-| Path | What |
-|------|------|
-| `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: stdout, stderr, the exit status |
-| `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
-| `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
-| `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt/cli.vlt` | The binary itself, run by the tests |
-| `build.rs` | Compiles `src/*.vlt` and `tests/vlt/*.vlt` with Voltaic as a library |
-| `coverage.toml` | `min = 95`: the coverage gate; it only rises, nothing may be excluded |
-| `flake.nix`, `nix/package.nix` | Package (from `Cargo.lock` alone), overlay, checks; the `id_vcov` input for coverage |
-| `devenv.nix` | `check`, `check-nix`, `coverage`; `devenv test` is the CI gate |
-| `.github/workflows/ci.yml` | devenv, flake, reproduce, gitleaks, coverage |
-| `.github/workflows/publish.yml` | Tag `vX.Y.Z`: version check, GitHub Release, binary + .crate + SBOM + provenance, crates.io |
-| `.github/rulesets/main.json` | The `main` ruleset `bin/onboard` applies |
-| `bin/onboard`, `bin/rename` | Repository settings; turning the template into your tool |
-<!-- template:end -->
-
-## Use
-
-```sh
-vtemplate            # hello, world
-vtemplate ada        # hello, ada
-vtemplate --version
-```
-
-With Nix: `nix run github:Industrial/id_vtemplate`. With cargo: `cargo install id_vtemplate`.
+| | |
+|---|---|
+| Cold first run (fresh cache, deps from the local registry) | 7.5 s |
+| Warm run, 3 prelude calls, new script each run, 20 runs | p50 0.54 s, p90 0.64 s |
+| id_vctx: per-file lines, tests and pub definitions, top 3 (glob + 2 searches + 18 reads) | 0.79 s, one call |
 
 ## Development
 
