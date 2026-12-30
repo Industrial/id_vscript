@@ -3,7 +3,7 @@
 -- read), read-only git and gh, and vrun for a shell command, which vctx's
 -- credential guard checks first, as it checks an agent's Bash.
 
-import id_vrun::perms::{Policy, refusal, stopped}
+import id_vrun::perms::{Policy, Verdict, refusal, stopped}
 
 import crate::prelude::wire::Request
 
@@ -86,7 +86,8 @@ bash_text d =
 -- ahead. vctx answers for the vctx tools, which are allowed as tools, so its
 -- calls meet the deny and ask rules only; git, gh and a shell command meet the
 -- whole decision (allow rules and the mode too), as vrun's `run` does. MCP
--- cannot prompt, so an ask is a refusal too.
+-- cannot prompt (vscript asks nobody), so an ask is a refusal too; a deny rule on
+-- the whole Bash tool is the switch that hands the shell to vrun and stops nothing.
 pub forbidden : &Policy -> &Decision -> Option String
 forbidden policy d =
   text = (bash_text d)?
@@ -94,7 +95,9 @@ forbidden policy d =
     | matches!(d, Decision::Run(p, _) if p == "vctx") = stopped policy (&text)
     | _                                              = id_vrun::perms::decide policy (&text)
   why = (refusal (&verdict))?
-  said = why.replace "vrun cannot prompt" "vscript cannot prompt"
+  said =
+    | matches!(verdict, Verdict::Asked(_)) = "{why} vscript cannot prompt: ask the user, or run it with vrun's `run`, which prompts."
+    | _                                     = why
   Some "refused by this session's Bash permission rules: {said}"
 
 -- The PreToolUse payload vctx's guard judges, for a shell command.
@@ -201,11 +204,11 @@ test "a deny rule sees every part of a shell command, past wrappers and assignme
   assert! \-> stops (&deny) "vrun" (&["-c", "devenv"])
   assert! \-> !(stops (&deny) "vrun" (&["-c", "devenvy"]))
 
-test "the rule forms: bare Bash, Bash(*), exact, prefix and inner wildcards"
+test "the rule forms: exact, prefix and inner wildcards; a whole-tool deny stops nothing"
   all = rules (&[]) (&[]) (&["Bash"]) Mode::Bypass
-  assert! \-> stops (&all) "git" (&["status"])
+  assert! \-> !(stops (&all) "git" (&["status"]))
   star = rules (&[]) (&[]) (&["Bash(*)"]) Mode::Bypass
-  assert! \-> stops (&star) "vrun" (&["-c", "true"])
+  assert! \-> !(stops (&star) "vrun" (&["-c", "true"]))
   exact = rules (&[]) (&[]) (&["Bash(git status)"]) Mode::Bypass
   assert! \-> stops (&exact) "git" (&["status"])
   assert! \-> !(stops (&exact) "git" (&["status", "--short"]))
@@ -218,7 +221,7 @@ test "the rule forms: bare Bash, Bash(*), exact, prefix and inner wildcards"
 test "an ask rule refuses with the way out, in every mode; deny wins over ask"
   ask = rules (&["Bash"]) (&["Bash(git show *)"]) (&[]) Mode::Bypass
   why = (judged (&ask) "git" (&["show", "HEAD"])).unwrap_or_default ()
-  assert! \-> why.contains "`git show HEAD` needs the user's approval (Bash(git show *) in /p/.claude/settings.json asks). vscript cannot prompt: ask the user, or run it with the Bash tool, which prompts." \-> "{why}"
+  assert! \-> why.contains "`git show HEAD` needs the user's approval (Bash(git show *) in /p/.claude/settings.json asks). vscript cannot prompt: ask the user, or run it with vrun's `run`, which prompts." \-> "{why}"
   assert! \-> stops (&(rules (&[]) (&["Bash(git show *)"]) (&[]) Mode::AcceptEdits)) "git" (&["show", "HEAD"])
   both = rules (&[]) (&["Bash(rm *)"]) (&["Bash(rm *)"]) Mode::Bypass
   assert! \-> ((judged (&both) "vrun" (&["-c", "rm x"])).unwrap_or_default ()).contains "denied by"

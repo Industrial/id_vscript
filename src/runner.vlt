@@ -484,4 +484,4 @@ test "the session's Bash rules are read once a run and judge every request befor
   assert! \-> !(log.contains (&"tool git log --oneline -n 3".to_string ())) \-> "{log:?}"
   assert! \-> log.contains (&"tool git status".to_string ()) \-> "{log:?}"
   assert! \-> log.iter ().any (\l -> l.starts_with "send {{\"code\":-1" && l.contains "denied by Bash(devenv *)") \-> "{log:?}"
-  assert! \-> log.iter ().any (\l -> l.contains "needs the user's approval" && l.contains "run it with the Bash tool") \-> "{log:?}"
+  assert! \-> log.iter ().any (\l -> l.contains "needs the user's approval" && l.contains "run it with vrun's `run`") \-> "{log:?}"
