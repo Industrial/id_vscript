@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 - 2026-12-30
+
+### Fixes
+
+- fix: id_vrun 0.4.0; a whole-tool Bash deny stops no script command (#11) (6806a21)
+
 ## 0.1.2 - 2026-12-30
 
 ### Fixes
