@@ -1,5 +1,5 @@
 {
-  description = "id_vtemplate: the id_v* repository template";
+  description = "id_vscript: Code mode for agents: run one short Voltaic script over vctx, vrun, git and gh, and return only its result";
 
   # Consumers set `inputs.nixpkgs.follows`, so this pin only matters for
   # building the repository on its own. The flake takes nothing from devenv:
@@ -23,12 +23,12 @@
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
   in {
     packages = forAllSystems (pkgs: rec {
-      id_vtemplate = pkgs.callPackage ./nix/package.nix {};
-      default = id_vtemplate;
+      id_vscript = pkgs.callPackage ./nix/package.nix {};
+      default = id_vscript;
     });
 
     overlays.default = final: _prev: {
-      id_vtemplate = final.callPackage ./nix/package.nix {};
+      id_vscript = final.callPackage ./nix/package.nix {};
     };
 
     # The package builds with its tests on (nix/package.nix: doCheck).

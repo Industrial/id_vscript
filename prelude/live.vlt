@@ -1,0 +1,75 @@
+-- The real link: requests and output on this process's stdout, replies on its
+-- stdin. The vscript that started the script is on the other end.
+
+import std::io::{BufRead, Write}
+import std::sync::Arc
+
+import id_effect::{Effect, Never, fail, succeed, suspend, sync}
+
+import super::ports::{Broker, Link}
+import super::wire::{Reply, Request, parse_reply, request_line}
+
+pub data Pipes = Pipes
+
+-- One line written whole and flushed; a closed pipe is the runner gone.
+written : given <W: Write> W -> String -> Result () String
+written sink text =
+  mut out = sink
+  ((out.write_all (text.as_bytes ())).and_then (\_ -> out.flush ())).map_err (\e -> "the runner is gone: {e}")
+
+-- A request written to `out`, its reply read from `back`.
+asked : given <R: BufRead, W: Write> R -> W -> Request -> Result Reply String
+asked input out r =
+  mut from = input
+  mut line = request_line (&r)
+  line.push '\n'
+  (written out line)?
+  mut back = String::new ()
+  n = ((from.read_line (&mut back)).map_err (\e -> "no reply: {e}"))?
+  | n == 0 = Err ("no reply: the runner closed the link".to_string ())
+  | _      = (parse_reply (&back)).ok_or ("a broken reply: {back.trim ()}".to_string ())
+
+lifted : Result Reply String -> Effect Reply String
+lifted r =
+  | r is Ok v  = succeed v
+  | r is Err e = fail e
+
+instance Link Pipes
+  call : &Self -> Request -> Effect Reply String
+  call it r = suspend $ move \-> lifted (asked (std::io::stdin ().lock ()) (std::io::stdout ().lock ()) r)
+
+  say : &Self -> String -> Effect () Never
+  say it text =
+    sync $ move \->
+      mut line = text
+      line.push '\n'
+      _gone = written (std::io::stdout ().lock ()) line
+      ()
+
+@cfg test
+import super::wire::{MARK, refused, request}
+
+pub broker : Broker
+broker = Broker {
+  inner = Arc::new Pipes,
+}
+
+test "a request goes out marked and its reply comes back"
+  r = request "git" (&["status"])
+  mut sent = Vec::new ()
+  got = asked (std::io::Cursor::new (b"{\"code\":0,\"out\":\"ok\",\"err\":\"\"}\n".to_vec ())) (&mut sent) r
+  assert_eq! \-> got.map (\g -> g.out) \-> Ok ("ok".to_string ())
+  assert! \-> (String::from_utf8_lossy (&sent)).starts_with MARK
+  closed = asked (std::io::Cursor::new (Vec::new ())) (&mut Vec::new ()) (request "git" (&[]))
+  assert! \-> closed.is_err ()
+  broken = asked (std::io::Cursor::new (b"nope\n".to_vec ())) (&mut Vec::new ()) (request "git" (&[]))
+  assert! \-> broken.is_err ()
+
+test "the live link's effects"
+  ok = lifted (Ok (refused ("x".to_string ())))
+  assert! \-> (ok.block_on ()).into_result ().is_ok ()
+  bad = lifted (Err ("no".to_string ()))
+  assert! \-> (bad.block_on ()).into_result ().is_err ()
+  p = broker ()
+  said = (p.inner.say (String::new ())).block_on ()
+  assert! \-> matches!(said, id_effect::Exit::Success(()))

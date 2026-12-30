@@ -1,0 +1,132 @@
+-- The MCP wire over stdio: JSON-RPC 2.0, one message per line (pure). One
+-- incoming line becomes the line to answer with, a script to run (whose
+-- outcome `result_line` answers), or nothing. vscript answers `initialize`,
+-- `ping`, `tools/list` and `tools/call` of its one tool, `run`.
+
+import serde_json::{Map, Value}
+
+import crate::program::REFERENCE
+import crate::runner::Outcome
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+pub const MAX_MESSAGE_BYTES : usize = 4194304
+
+pub const INSTRUCTIONS : &str = "vscript runs one short Voltaic script that calls vctx, vrun, git and gh as functions and returns only what the script emits. Use it instead of a chain of tool calls when the answer needs several reads, searches or commands put together: counting, filtering, joining. The script is confined: it reads and runs only through those functions."
+
+@derive Debug Clone PartialEq
+pub data Incoming
+  = Answer String
+  | Run Value String
+  | Quiet
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vscript"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+-- The one tool, with the prelude's reference as its description.
+pub definitions : Value
+definitions =
+  script = object_of $ [pair "type" (Value::from "string"), pair "description" (Value::from "the script: the body of main, Voltaic")].to_vec ()
+  props  = object_of $ [pair "script" script].to_vec ()
+  schema = object_of $ [pair "type" (Value::from "object"), pair "properties" props, pair "required" (Value::Array ([Value::from "script"].to_vec ()))].to_vec ()
+  run    = object_of $ [pair "name" (Value::from "run"), pair "description" (Value::from REFERENCE), pair "inputSchema" schema].to_vec ()
+  Value::Array $ [run].to_vec ()
+
+called : Value -> &Value -> Incoming
+called id params =
+  name   = ((params.get "name").and_then (\v -> v.as_str ())).unwrap_or ""
+  script = ((params.get "arguments").and_then (\a -> a.get "script")).and_then (\s -> s.as_str ())
+  | name != "run"          = Incoming::Answer $ failure id (-32602) "no tool named {name}"
+  | script is Some text    = Incoming::Run id (text.to_string ())
+  | _                      = Incoming::Answer $ failure id (-32602) ("run needs a script".to_string ())
+
+answered : Value -> &str -> &Value -> Incoming
+answered id method params =
+  | method is "initialize" = Incoming::Answer $ reply id $ initialized params
+  | method is "ping"       = Incoming::Answer $ reply id $ Value::Object $ Map::new ()
+  | method is "tools/list" = Incoming::Answer $ reply id $ object_of $ [pair "tools" (definitions ())].to_vec ()
+  | method is "tools/call" = called id params
+  | _                      = Incoming::Answer $ failure id (-32601) "method not found: {method}"
+
+-- One incoming line to what to do about it.
+pub classify : &str -> Incoming
+classify line =
+  text = line.trim ()
+  | text.is_empty ()                = Incoming::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Incoming::Answer $ failure Value::Null (-32600) $ "message too large".to_string ()
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Incoming::Answer $ failure Value::Null (-32700) "parse error: {e}"
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | method.is_empty ()      = Incoming::Quiet
+      | msg.get "id" is Some id = answered (id.clone ()) (&method) params
+      | _                       = Incoming::Quiet
+
+-- A run's outcome as the answer to its `tools/call`.
+pub result_line : Value -> &Outcome -> String
+result_line id o =
+  text = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from (o.text.as_str ())].to_vec ()
+  reply id $ object_of $ [pair "content" (Value::Array $ [text].to_vec ()), pair "isError" $ Value::Bool o.failed].to_vec ()
+
+@cfg test
+answer_of : &str -> Value
+answer_of line =
+  | classify line is Incoming::Answer out = (serde_json::from_str (&out)).unwrap_or (Value::Null)
+  | _                                      = Value::Null
+
+test "initialize names vscript and offers tools; notifications get nothing"
+  v = answer_of "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}"
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vscript"
+  assert_eq! \-> classify "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Incoming::Quiet
+  assert_eq! \-> classify " " \-> Incoming::Quiet
+  assert_eq! \-> classify "{{\"jsonrpc\":\"2.0\",\"id\":9}}" \-> Incoming::Quiet
+  pong = answer_of "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}"
+  assert! \-> pong["result"].is_object ()
+
+test "tools/list is the one tool, its description the reference"
+  v = answer_of "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}}"
+  assert_eq! \-> v["result"]["tools"][0]["name"] \-> "run"
+  assert_eq! \-> v["result"]["tools"][0]["description"] \-> REFERENCE
+  assert_eq! \-> v["result"]["tools"][0]["inputSchema"]["required"][0] \-> "script"
+
+test "tools/call of run is a script to run; its outcome is the answer"
+  got = classify "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{{\"script\":\"emit \\\"x\\\"\"}}}}}}"
+  assert_eq! \-> got \-> Incoming::Run (Value::from 4) ("emit \"x\"".to_string ())
+  line = result_line (Value::from 4) (&Outcome {
+    text = "x".to_string (),
+    failed = true,
+  })
+  v = (serde_json::from_str (&line)).unwrap_or (Value::Null) : Value
+  assert_eq! \-> v["result"]["content"][0]["text"] \-> "x"
+  assert_eq! \-> v["result"]["isError"] \-> true
+
+test "bad input: parse error, unknown method, unknown tool, no script, too large"
+  assert_eq! \-> (answer_of "{{nope")["error"]["code"] \-> -32700
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\"}}")["error"]["code"] \-> -32601
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"x\"}}}}")["error"]["code"] \-> -32602
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\"}}}}")["error"]["code"] \-> -32602
+  huge = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  assert_eq! \-> (answer_of (&huge))["error"]["code"] \-> -32600

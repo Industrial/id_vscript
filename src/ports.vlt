@@ -1,11 +1,16 @@
--- The capabilities: every way the program touches the world, as a trait whose
--- methods return an Effect, behind a newtype that is the capability's identity
--- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
--- provide in-memory ones through the same traits.
+-- The capabilities: every way vscript touches the world, as a trait whose
+-- methods return an Effect, behind a newtype that is the capability's
+-- identity. `live.vlt` holds the real ones; the tests in `runner.vlt`,
+-- `app.vlt` and `serve.vlt` provide in-memory ones through the same traits.
 
 import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
+
+import voltaic_diag::Diagnostic
+
+import crate::cli::Source
+import crate::prelude::wire::Reply
 
 -- Where text goes.
 pub class Printer
@@ -14,6 +19,69 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- Voltaic's Rust for a program, and the map from its lines back.
+@derive Debug Clone PartialEq Eq
+pub data Emitted
+  pub generated String
+  pub map  String
+
+-- A build of the session: the Rust to build, the session directory, the run
+-- directory the binary is copied into, and whether cargo may go online.
+@derive Debug Clone PartialEq Eq
+pub data Build
+  pub dir     String
+  pub generated String
+  pub run     String
+  pub offline bool
+
+-- What the build said: whether it built, cargo's stderr, the binary.
+@derive Debug Clone PartialEq Eq
+pub data Built
+  pub ok     bool
+  pub stderr String
+  pub binary String
+
+-- A tool to run for a script: the program, its arguments, its stdin.
+@derive Debug Clone PartialEq Eq
+pub data Call
+  pub program String
+  pub args    (Vec String)
+  pub input   (Option String)
+  pub cwd     String
+
+-- The compiled script, started: its binary and run directory.
+@derive Debug Clone PartialEq Eq
+pub data Launch
+  pub binary String
+  pub run    String
+
+-- How the script ended: its exit code (128 + N for a signal) and its stderr.
+@derive Debug Clone PartialEq Eq
+pub data Finished
+  pub code   i32
+  pub stderr String
+
+-- The script while it runs: its output lines and requests, and the replies.
+pub class Child
+  next : &Self -> Effect (Option String) Never
+  send : &Self -> String -> Effect () Never
+  wait : &Self -> Effect Finished Never
+
+-- The machine: the session directory, the compiler and cargo, the tools a
+-- script asks for, the script process, spill files and the input.
+pub class Machine
+  prepare   : &Self -> String -> Vec (String, String) -> Effect () String
+  write     : &Self -> String -> String -> Effect () String
+  transpile : &Self -> String -> Effect Emitted (Vec Diagnostic)
+  scratch   : &Self -> String -> Effect String String
+  build     : &Self -> Build -> Effect Built String
+  tool      : &Self -> Call -> Effect Reply Never
+  spawn     : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
+  clean     : &Self -> String -> Effect () Never
+  spill     : &Self -> String -> String -> Effect String String
+  input     : &Self -> Source -> Effect String String
+  line      : &Self -> Effect (Option String) Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -26,6 +94,10 @@ pub newtype Stderr = Stderr
 @derive Clone
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
+
+@derive Clone
+pub newtype Host = Host
+  pub inner (Arc (dyn Machine + Send + Sync))
 
 pub type AppEnv = caps!(Stdout, Stderr, Exit)
 

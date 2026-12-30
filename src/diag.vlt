@@ -1,0 +1,129 @@
+-- Errors in a script's own terms (pure): Voltaic's diagnostics and rustc's
+-- messages, put at script lines, one line each; and a stop (a panic) at the
+-- script line that called it.
+
+import voltaic_diag::{Diagnostic, Severity, SourceMap, line_col, parse_map}
+import voltaic_driver::{RustcMessage, remap_file}
+
+import crate::program::script_place
+
+-- The emitted Rust's file name in the session, as rustc's messages give it.
+pub const RUST_FILE : &str = "script.rs"
+
+-- At most this many bad are shown; the first ones are the ones that matter.
+pub const MAX_ERRORS : usize = 8
+
+-- `line L:C` in the script, or `prelude` for a place before it.
+place : &str -> (usize, usize) -> String
+place program span =
+  (line, col) = line_col program span.0
+  | script_place line col is Some (l, c) = "line {l}:{c}"
+  | _                                    = "prelude".to_string ()
+
+-- One diagnostic as one line, with its help after it when it has one.
+pub shown : &str -> &Diagnostic -> String
+shown program d =
+  kind =
+    | d.severity == Severity::Error = "error"
+    | _                             = "warning"
+  head = "{place program (d.span.0, d.span.1)}: {kind}[{d.code.text ()}]: {d.message.trim ()}"
+  | d.help.as_ref () is Some help = "{head} (help: {help.trim ().replace '\n' " "})"
+  | _                   = head
+
+-- The errors among `found`, at most MAX_ERRORS, and how many more there were.
+pub listed : &str -> &[Diagnostic] -> String
+listed program found =
+  bad = (found.iter ().filter (\d -> d.severity == Severity::Error)).collect () : Vec &Diagnostic
+  every =
+    | bad.is_empty () = (found.iter ()).collect () : Vec &Diagnostic
+    | _                  = bad
+  mut out = ((every.iter ().take MAX_ERRORS).map (\d -> shown program d)).collect () : Vec String
+  | every.len () > MAX_ERRORS = out.push "[{every.len () - MAX_ERRORS} more]"
+  out.join "\n"
+
+-- rustc's short messages on the emitted Rust, at script lines. A message the
+-- map cannot place is kept as rustc wrote it.
+pub rustc_errors : &str -> &str -> &str -> String
+rustc_errors stderr map_text program =
+  map = (parse_map map_text).unwrap_or_default ()
+  messages = ((stderr.lines ().filter_map RustcMessage::parse).filter (\m -> m.is_error () && m.path.ends_with RUST_FILE)).collect () : Vec RustcMessage
+  | messages.is_empty () = raw_errors stderr
+  | _                    =
+    found = (messages.iter ().map (\m -> placed (&map) program m)).collect () : Vec Diagnostic
+    listed program (&found)
+
+placed : &SourceMap -> &str -> &RustcMessage -> Diagnostic
+placed map program m =
+  | remap_file m map RUST_FILE program is Some d = d
+  | _                                           = Diagnostic {
+    code = voltaic_diag::DiagnosticCode::Foreign ("rustc".to_string ()),
+    severity = Severity::Error,
+    message = m.message.clone (),
+    span = (program.len (), program.len ()),
+    related = Vec::new (),
+    notes = Vec::new (),
+    help = None,
+    path = RUST_FILE.to_string (),
+    source = String::new (),
+  }
+
+-- What cargo said when no message was rustc's: its error lines, or its tail.
+pub raw_errors : &str -> String
+raw_errors stderr =
+  bad = (stderr.lines ().filter (\l -> l.contains "error")).collect () : Vec &str
+  kept =
+    | bad.is_empty () = (stderr.lines ().rev ().take MAX_ERRORS).collect () : Vec &str
+    | _                  = (bad.into_iter ().take MAX_ERRORS).collect () : Vec &str
+  ((kept.iter ().map (\l -> l.trim ())).collect () : Vec &str).join "\n"
+
+-- A stop: the prelude's panic line, put at the script line that called it.
+-- None when the script did not panic.
+pub stopped : &str -> &str -> &str -> Option String
+stopped stderr map_text mark =
+  map = (parse_map map_text).unwrap_or_default ()
+  line = (stderr.lines ().find (\l -> l.starts_with mark))?
+  rest = line[mark.len ()..line.len ()].to_string ()
+  (at, why) = (rest.split_once ' ').unwrap_or ((&rest, ""))
+  row = ((at.split_once ':').and_then (\p -> (p.0.parse () : Result usize std::num::ParseIntError).ok ())).unwrap_or 0
+  where_ =
+    | (map.origin row).and_then (\o -> script_place o.src_line o.src_col) is Some (l, _) = "line {l}"
+    | _                                                                              = "the prelude".to_string ()
+  Some "stopped at {where_}: {why}"
+
+test "a diagnostic in the script is shown at its script line"
+  program = crate::program::program_of "x = 1\ny = nope"
+  at = (program.find "nope").unwrap_or_default ()
+  d = Diagnostic {
+    code = voltaic_diag::DiagnosticCode::Foreign ("E0425".to_string ()),
+    severity = Severity::Error,
+    message = "cannot find value `nope`".to_string (),
+    span = (at, at + 4),
+    related = Vec::new (),
+    notes = Vec::new (),
+    help = Some ("a local\nis meant".to_string ()),
+    path = "x".to_string (),
+    source = String::new (),
+  }
+  assert_eq! \-> shown (&program) (&d) \-> "line 2:5: error[E0425]: cannot find value `nope` (help: a local is meant)"
+  early = Diagnostic {
+    span = (0, 1),
+    help = None,
+    severity = Severity::Warning,
+    ...d.clone ()
+  }
+  assert_eq! \-> shown (&program) (&early) \-> "prelude: warning[E0425]: cannot find value `nope`"
+  many = (std::iter::repeat_n (d.clone ()) 10).collect () : Vec Diagnostic
+  out = listed (&program) (&many)
+  assert_eq! \-> out.lines ().count () \-> MAX_ERRORS + 1
+  assert! \-> out.ends_with "[2 more]"
+  assert_eq! \-> listed (&program) (std::slice::from_ref (&early)) \-> shown (&program) (&early)
+
+test "cargo's words are kept when rustc said nothing about the script"
+  assert_eq! \-> rustc_errors "error: could not find `Cargo.toml`\nmore" "" "" \-> "error: could not find `Cargo.toml`"
+  assert_eq! \-> raw_errors "a\nb" \-> "b\na"
+  unmapped = rustc_errors "script.rs:3:5: error[E0308]: mismatched types" "" "p"
+  assert! \-> unmapped.contains "mismatched types" \-> "{unmapped}"
+
+test "a stop is put at its script line, or in the prelude"
+  assert_eq! \-> stopped "nothing" "" "@" \-> None
+  assert_eq! \-> stopped "x\n@3:9 vctx read: exit 2" "" "@" \-> Some ("stopped at the prelude: vctx read: exit 2".to_string ())

@@ -1,0 +1,35 @@
+-- The script's one capability: the link to the vscript that runs it. A tool
+-- call is a request over the link; output is text sent over it. `live.vlt`
+-- holds the real link (the process's stdin and stdout); the tests in
+-- `api.vlt` use an in-memory one.
+
+import std::cell::RefCell
+import std::sync::Arc
+
+import id_effect::{Effect, Never}
+
+import super::wire::{Reply, Request}
+
+pub class Link
+  call : &Self -> Request -> Effect Reply String
+  say  : &Self -> String -> Effect () Never
+
+@derive Clone
+pub newtype Broker = Broker
+  pub inner (Arc (dyn Link + Send + Sync))
+
+-- One link per thread: a test thread installs its own.
+rust
+  thread_local! {
+    static CURRENT: RefCell<Option<Broker>> = const { RefCell::new(None) };
+  }
+
+-- The link this thread's prelude calls go over, from now on.
+pub install : Broker -> ()
+install b =
+  _old = CURRENT.with (move \c -> c.replace (Some b))
+  ()
+
+-- The link installed on this thread, if any.
+pub installed : Option Broker
+installed = CURRENT.with (\c -> c.borrow ().clone ())

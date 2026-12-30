@@ -1,24 +1,36 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, and the machine
+-- (the session directory, Voltaic and cargo, the tools, the script process).
+-- Plus the program edge: the settings from the environment, one layer, and
+-- `start`, which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- real machine; the program is tested on in-memory capabilities.
 
-import std::io::Write
-import std::process::ExitCode
-import std::sync::Arc
+import std::io::{BufRead, BufReader, Write}
+import std::path::Path
+import std::process::{ChildStdin, ChildStdout, Command, ExitCode, Stdio}
+import std::sync::{Arc, Mutex, PoisonError}
 import std::sync::atomic::{AtomicU8, Ordering}
 
-import id_effect::{Effect, Layer, Never, sync}
+import id_effect::{Effect, Layer, Never, fail, succeed, suspend, sync}
 
-import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import voltaic_diag::Diagnostic
+
+import crate::app::{VERSION, program}
+import crate::cli::Source
+import crate::ports::{AppEnv, Build, Built, Call, Child, Emitted, Exit, Exiting, Finished, Host, Launch, Machine, Printer, Stderr, Stdout, env}
+import crate::prelude::wire::{Reply, refused}
+import crate::program::{session_files, session_name}
+import crate::runner::{CAP, Settings}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
 
--- Written whole; a closed pipe is not worth a panic.
+-- A script may use this much CPU time, in seconds, and write files this large.
+pub const CPU_SECONDS : u64 = 60
+
+pub const FILE_BYTES : u64 = 67108864
+
 data StdoutPrinter = StdoutPrinter
 
 instance Printer StdoutPrinter
@@ -38,7 +50,6 @@ written sink text =
   (sink.flush ()).ok ()
   ()
 
--- The status, kept for `start` to return.
 data LiveExit
   code (Arc AtomicU8)
 
@@ -48,7 +59,310 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
--- The live environment, its status kept in `code`.
+-- A Result as an Effect.
+lifted : given <A: Send + 'static, E: Send + 'static> Result A E -> Effect A E
+lifted r =
+  | r is Ok v  = succeed v
+  | r is Err e = fail e
+
+io : given <A> std::io::Result A -> &str -> Result A String
+io r what = r.map_err (\e -> "{what}: {e}")
+
+-- A file written only when its text differs, its directory made first.
+put : &Path -> &str -> Result () String
+put path text =
+  shown = path.display ().to_string ()
+  | (std::fs::read_to_string path).ok ().as_deref () == Some text = Ok ()
+  | _                                                             =
+    | path.parent () is Some dir = (io (std::fs::create_dir_all dir) (&shown))?
+    io (std::fs::write path text) (&shown)
+
+-- The session's files; the lock file only when there is none (cargo keeps it).
+pub prepared : String -> Vec (String, String) -> Result () String
+prepared dir files =
+  mut it = files.iter ()
+  mut done = Ok ()
+  loop
+    Some f = it.next () else break
+    path = (Path::new (&dir)).join (&f.0)
+    | done.is_ok () && !(f.0 == "Cargo.lock" && path.exists ()) = done := put (&path) (&f.1)
+  done
+
+pub transpiled : String -> Result Emitted (Vec Diagnostic)
+transpiled path =
+  got = (voltaic_driver::emit_file (Path::new (&path)) "script.vlt")?
+  Ok Emitted {
+    generated = got.r#rust,
+    map = got.map,
+  }
+
+-- Nanoseconds since the epoch, for names that do not collide.
+stamp : u128
+stamp = ((std::time::SystemTime::now ()).duration_since std::time::UNIX_EPOCH).map_or 0 (\d -> d.as_nanos ())
+
+pub fresh_run : String -> Result String String
+fresh_run dir =
+  run = "{dir}/runs/{std::process::id ()}-{stamp ()}"
+  (io (std::fs::create_dir_all (&run)) (&run))?
+  Ok run
+
+cargo : String
+cargo = (std::env::var "VSCRIPT_CARGO").unwrap_or ("cargo".to_string ())
+
+-- The session built with cargo, under the session's lock so two runs do not
+-- build over each other; the binary copied out into the run directory.
+pub built : Build -> Result Built String
+built b = built_with (cargo ()) b
+
+-- The same with a given cargo (the tests give a stand-in).
+pub built_with : String -> Build -> Result Built String
+built_with program b =
+  lock_path = "{b.dir}/.lock"
+  lock = (io (std::fs::File::create (&lock_path)) (&lock_path))?
+  (io (lock.lock ()) (&lock_path))?
+  (put (&(Path::new (&b.dir)).join crate::diag::RUST_FILE) (&b.generated))?
+  mut c = Command::new (&program)
+  c.args (["build", "--quiet", "--message-format", "short"])
+  -- Offline once the session has built: no index update on the warm path.
+  target = "{b.dir}/target"
+  | b.offline && (Path::new (&target)).exists () = c.arg "--offline"
+  c.current_dir (&b.dir)
+  c.env "CARGO_TARGET_DIR" (&target)
+  c.env "CARGO_INCREMENTAL" "1"
+  out = (io (c.output ()) "cargo (set VSCRIPT_CARGO if it is not on PATH)")?
+  stderr = (String::from_utf8_lossy (&out.stderr)).into_owned ()
+  binary = "{b.run}/script"
+  ok = out.status.success () && (std::fs::copy ("{b.dir}/target/debug/script") (&binary)).is_ok ()
+  Ok Built {
+    ok,
+    stderr,
+    binary,
+  }
+
+-- A tool run for a script, in the session's working directory.
+pub tooled : Call -> Reply
+tooled c =
+  mut cmd = Command::new (&c.program)
+  cmd.args (&c.args)
+  cmd.current_dir (&c.cwd)
+  cmd.stdout (Stdio::piped ())
+  cmd.stderr (Stdio::piped ())
+  | c.input.is_some () = cmd.stdin (Stdio::piped ())
+  | _                  = cmd.stdin (Stdio::null ())
+  started = cmd.spawn ()
+  | started is Err e     = refused "cannot run {c.program}: {e}"
+  | started is Ok child  =
+    mut child = child
+    fed (child.stdin.take ()) c.input
+    | child.wait_with_output () is Ok out =
+      Reply {
+        code = out.status.code ().unwrap_or (-1),
+        out = (String::from_utf8_lossy (&out.stdout)).into_owned (),
+        err = (String::from_utf8_lossy (&out.stderr)).into_owned (),
+      }
+    | _                                   = refused "{c.program} did not finish"
+
+-- Text written to a child's stdin, which is then closed.
+fed : Option ChildStdin -> Option String -> ()
+fed pipe text =
+  | (pipe, text) is (Some p, Some t) =
+    mut p = p
+    (p.write_all (t.as_bytes ())).ok ()
+  ()
+
+-- The script as it runs: its pipes, the process, and its stderr's file.
+data LiveChild
+  input  (Mutex (Option ChildStdin))
+  output (Mutex (BufReader ChildStdout))
+  child  (Mutex std::process::Child)
+  stderr_file String
+
+next_line : &LiveChild -> Option String
+next_line c =
+  mut line = String::new ()
+  mut out = c.output.lock ().unwrap_or_else PoisonError::into_inner
+  | out.read_line (&mut line) is Ok n =
+    | n == 0 = None
+    | _      =
+      | line.ends_with '\n' = line.pop ()
+      Some line
+  | _                                 = None
+
+sent : &LiveChild -> String -> ()
+sent c line =
+  mut held = c.input.lock ().unwrap_or_else PoisonError::into_inner
+  text = "{line}\n"
+  | held.as_mut () is Some pipe =
+    written_ok = pipe.write_all (text.as_bytes ())
+    (written_ok.and_then (\_ -> pipe.flush ())).ok ()
+  ()
+
+ended : &LiveChild -> Finished
+ended c =
+  _closed = (c.input.lock ().unwrap_or_else PoisonError::into_inner).take ()
+  status = (c.child.lock ().unwrap_or_else PoisonError::into_inner).wait ()
+  code = status.map_or (-1) (\s -> exit_code s)
+  Finished {
+    code,
+    stderr = (std::fs::read_to_string (&c.stderr_file)).unwrap_or_default (),
+  }
+
+-- An exit status as a number: the code, or 128 + the signal.
+exit_code : std::process::ExitStatus -> i32
+exit_code s =
+  | s.code () is Some n = n
+  | _                   = 128 + (std::os::unix::process::ExitStatusExt::signal (&s)).unwrap_or 0
+
+instance Child LiveChild
+  next : &Self -> Effect (Option String) Never
+  next it = succeed (next_line it)
+
+  send : &Self -> String -> Effect () Never
+  send it line =
+    sent it line
+    succeed (())
+
+  wait : &Self -> Effect Finished Never
+  wait it = succeed (ended it)
+
+-- The compiled script started: no environment but its scratch directory, in
+-- the scratch directory, with CPU and file-size limits. The sandbox itself
+-- is the script's first act (prelude/sandbox.vlt).
+pub launched : Launch -> Result (Arc (dyn Child + Send + Sync)) String
+launched l =
+  stderr_file = "{l.run}/stderr.txt"
+  log = (io (std::fs::File::create (&stderr_file)) (&stderr_file))?
+  mut cmd = Command::new (&l.binary)
+  cmd.env_clear ()
+  cmd.env "VSCRIPT_SCRATCH" (&l.run)
+  cmd.env "HOME" (&l.run)
+  cmd.env "TMPDIR" (&l.run)
+  cmd.env "LANG" "C.UTF-8"
+  cmd.current_dir (&l.run)
+  cmd.stdin (Stdio::piped ())
+  cmd.stdout (Stdio::piped ())
+  cmd.stderr (Stdio::from log)
+  limited (&mut cmd) CPU_SECONDS FILE_BYTES
+  mut child = (io (cmd.spawn ()) (&l.binary))?
+  input = child.stdin.take ()
+  output = ((child.stdout.take ()).ok_or ("the script has no stdout".to_string ()))?
+  shared : Arc (dyn Child + Send + Sync) = Arc::new LiveChild {
+    input = Mutex::new input,
+    output = Mutex::new (BufReader::new output),
+    child = Mutex::new child,
+    stderr_file,
+  }
+  Ok shared
+
+rust
+  /// RLIMIT_CPU and RLIMIT_FSIZE on the child, set between fork and exec.
+  fn limited(cmd: &mut std::process::Command, cpu: u64, fsize: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setrlimit is async-signal-safe and touches no memory of ours.
+    unsafe {
+      cmd.pre_exec(move || {
+        let cpu_limit = libc::rlimit { rlim_cur: cpu, rlim_max: cpu + 5 };
+        let file_limit = libc::rlimit { rlim_cur: fsize, rlim_max: fsize };
+        libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit);
+        libc::setrlimit(libc::RLIMIT_FSIZE, &file_limit);
+        Ok(())
+      });
+    }
+  }
+
+-- The whole output, kept private to the user, where the capped text says.
+pub spilled : String -> String -> Result String String
+spilled dir text =
+  (io (std::fs::create_dir_all (&dir)) (&dir))?
+  path = "{dir}/{stamp ()}.txt"
+  mut options = std::fs::OpenOptions::new ()
+  options.write true
+  options.create_new true
+  std::os::unix::fs::OpenOptionsExt::mode (&mut options) 384
+  mut file = (io (options.open (&path)) (&path))?
+  (io (file.write_all (text.as_bytes ())) (&path))?
+  Ok path
+
+pub inputted : Source -> Result String String
+inputted source =
+  | source is Source::File f   = io (std::fs::read_to_string (&f)) (&"cannot read {f}")
+  | source is Source::Inline s = Ok s
+  | _                          = io (std::io::read_to_string (std::io::stdin ())) "stdin"
+
+-- One line of input, None at its end.
+pub line_from : given <R: BufRead> R -> Option String
+line_from input =
+  mut input = input
+  mut line = String::new ()
+  | input.read_line (&mut line) is Ok n =
+    | n == 0 = None
+    | _      = Some line
+  | _                                     = None
+
+data LiveMachine = LiveMachine
+
+instance Machine LiveMachine
+  prepare : &Self -> String -> Vec (String, String) -> Effect () String
+  prepare it dir files = suspend $ move \-> lifted (prepared dir files)
+
+  write : &Self -> String -> String -> Effect () String
+  write it path text = suspend $ move \-> lifted (put (Path::new (&path)) (&text))
+
+  transpile : &Self -> String -> Effect Emitted (Vec Diagnostic)
+  transpile it path = suspend $ move \-> lifted (transpiled path)
+
+  scratch : &Self -> String -> Effect String String
+  scratch it dir = suspend $ move \-> lifted (fresh_run dir)
+
+  build : &Self -> Build -> Effect Built String
+  build it b = suspend $ move \-> lifted (built b)
+
+  tool : &Self -> Call -> Effect Reply Never
+  tool it c = sync $ move \-> tooled c
+
+  spawn : &Self -> Launch -> Effect (Arc (dyn Child + Send + Sync)) String
+  spawn it l = suspend $ move \-> lifted (launched l)
+
+  clean : &Self -> String -> Effect () Never
+  clean it path =
+    sync $ move \->
+      _gone = std::fs::remove_dir_all (&path)
+      ()
+
+  spill : &Self -> String -> String -> Effect String String
+  spill it dir text = suspend $ move \-> lifted (spilled dir text)
+
+  input : &Self -> Source -> Effect String String
+  input it source = suspend $ move \-> lifted (inputted source)
+
+  line : &Self -> Effect (Option String) Never
+  line it = sync $ move \-> line_from (std::io::stdin ().lock ())
+
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ().filter (\v -> !v.is_empty ())
+
+-- The cache root: VSCRIPT_CACHE, else $XDG_CACHE_HOME/vscript, else ~/.cache/vscript.
+pub cache_root : Option String -> Option String -> Option String -> String
+cache_root own xdg home =
+  | own is Some dir = dir
+  | xdg is Some dir = "{dir}/vscript"
+  | _               =
+    base = home.unwrap_or ("/tmp".to_string ())
+    "{base}/.cache/vscript"
+
+pub settings : Settings
+settings =
+  root = cache_root (env_of "VSCRIPT_CACHE") (env_of "XDG_CACHE_HOME") (env_of "HOME")
+  name = session_name VERSION (&session_files ())
+  cwd = (std::env::current_dir ()).map_or (".".to_string ()) (\d -> d.to_string_lossy ().into_owned ())
+  Settings {
+    dir = "{root}/{name}",
+    spill = "{root}/spill",
+    cwd,
+    cap = CAP,
+    online = false,
+  }
+
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new StdoutPrinter,
@@ -60,15 +374,28 @@ layer code = Layer::succeed $ env (Stdout {
   }),
 })
 
+pub host : Host
+host = Host {
+  inner = Arc::new LiveMachine,
+}
+
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
   code = Arc::new $ AtomicU8::new DIED
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  _ran = ((program (host ()) (settings ()) (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
-test "the live capabilities print and keep the status"
+@cfg test
+temp : &str -> String
+temp tag =
+  dir = (std::env::temp_dir ()).join "vscript-live-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (&dir)).ok ()
+  dir.to_string_lossy ().into_owned ()
+
+test "the live printers and status"
   out = (StdoutPrinter.print (String::new ())).block_on ()
   assert! \-> matches!(out, id_effect::Exit::Success(()))
   err = (StderrPrinter.print (String::new ())).block_on ()
@@ -80,3 +407,151 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "the session's files are written once, the lock file only when missing"
+  dir = temp "prepare"
+  files = [("a/b.txt".to_string (), "one".to_string ()), ("Cargo.lock".to_string (), "lock".to_string ())].to_vec ()
+  assert! \-> (prepared (dir.clone ()) (files.clone ())).is_ok ()
+  (std::fs::write ("{dir}/Cargo.lock") "kept").ok ()
+  assert! \-> (prepared (dir.clone ()) (files.clone ())).is_ok ()
+  assert_eq! \-> (std::fs::read_to_string ("{dir}/a/b.txt")).ok () \-> Some ("one".to_string ())
+  assert_eq! \-> (std::fs::read_to_string ("{dir}/Cargo.lock")).ok () \-> Some ("kept".to_string ())
+  assert! \-> (prepared ("/proc/no/such".to_string ()) files).is_err ()
+  m = LiveMachine
+  w = (m.write ("{dir}/c.txt") ("x".to_string ())).block_on ()
+  assert! \-> w.into_result ().is_ok ()
+  run = (m.scratch (dir.clone ())).block_on ().into_result ()
+  assert! \-> run.is_ok ()
+  _c = (m.clean (dir.clone ())).block_on ()
+  assert! \-> !(Path::new (&dir)).exists ()
+
+test "a script transpiles, and one that does not parse says where"
+  dir = temp "transpile"
+  good = "{dir}/good.vlt"
+  (std::fs::write (&good) (crate::program::program_of "1 + 1")).ok ()
+  e = (LiveMachine.transpile good).block_on ().into_result ()
+  assert! \-> e.ok ().map (\x -> x.generated.contains "fn main") == Some true
+  bad = "{dir}/bad.vlt"
+  (std::fs::write (&bad) "main =\n  x = (\n").ok ()
+  assert! \-> (transpiled bad).is_err ()
+
+test "a tool runs in its directory, with its stdin; a missing one is refused"
+  dir = temp "tool"
+  r = tooled (Call {
+    program = "sh".to_string (),
+    args = ["-c".to_string (), "pwd; cat".to_string ()].to_vec (),
+    input = Some ("in".to_string ()),
+    cwd = dir.clone (),
+  })
+  assert_eq! \-> r.code \-> 0
+  assert! \-> r.out.ends_with (&"tool-{std::process::id ()}\nin") \-> "{r.out}"
+  missing = (LiveMachine.tool (Call {
+    program = "/no/such/tool".to_string (),
+    args = Vec::new (),
+    input = None,
+    cwd = dir,
+  })).block_on ().into_result ()
+  assert_eq! \-> missing.map (\m -> m.code) \-> Ok (-1)
+
+test "the script process: lines out, replies in, its end and stderr"
+  dir = temp "spawn"
+  script = "{dir}/child.sh"
+  (std::fs::write (&script) "#!/bin/sh\necho one\nread x\necho \"got $x\"\necho oops >&2\nexit 3\n").ok ()
+  _chmod = tooled (Call {
+    program = "chmod".to_string (),
+    args = ["+x".to_string (), script.clone ()].to_vec (),
+    input = None,
+    cwd = dir.clone (),
+  })
+  child = ((LiveMachine.spawn (Launch {
+    binary = script,
+    run = dir.clone (),
+  })).block_on ()).into_result ()
+  assert! \-> child.is_ok ()
+  c = child.unwrap_or_else (\_ -> panic! \-> "spawned")
+  first = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> first.ok () \-> Some (Some ("one".to_string ()))
+  _s = (c.send ("two".to_string ())).block_on ()
+  second = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> second.ok () \-> Some (Some ("got two".to_string ()))
+  end = (c.next ()).block_on ().into_result ()
+  assert_eq! \-> end.ok () \-> Some None
+  f = (c.wait ()).block_on ().into_result ()
+  assert_eq! \-> f.ok () \-> Some (Finished {
+    code = 3,
+    stderr = "oops\n".to_string (),
+  })
+  gone = (LiveMachine.spawn (Launch {
+    binary = "/no/such/binary".to_string (),
+    run = dir,
+  })).block_on ().into_result ()
+  assert! \-> gone.is_err ()
+
+test "spills are private files; inputs are files, inline text or stdin"
+  dir = temp "spill"
+  path = ((LiveMachine.spill ("{dir}/s") ("all".to_string ())).block_on ()).into_result ()
+  assert! \-> path.is_ok ()
+  p = path.unwrap_or_default ()
+  assert_eq! \-> (std::fs::read_to_string (&p)).ok () \-> Some ("all".to_string ())
+  mode = (std::fs::metadata (&p)).map_or 0 (\m -> std::os::unix::fs::PermissionsExt::mode (&m.permissions ()) & 511)
+  assert_eq! \-> mode \-> 384
+  assert_eq! \-> inputted (Source::Inline ("x".to_string ())) \-> Ok ("x".to_string ())
+  assert! \-> (inputted (Source::File ("/no/such.vlt".to_string ()))).is_err ()
+  file = (LiveMachine.input (Source::File p)).block_on ().into_result ()
+  assert! \-> file.is_ok ()
+
+test "the cache root, and the settings from the environment"
+  assert_eq! \-> cache_root (Some ("/c".to_string ())) None None \-> "/c"
+  assert_eq! \-> cache_root None (Some ("/x".to_string ())) None \-> "/x/vscript"
+  assert_eq! \-> cache_root None None (Some ("/h".to_string ())) \-> "/h/.cache/vscript"
+  s = settings ()
+  assert! \-> s.dir.contains (VERSION)
+  assert_eq! \-> s.cap \-> CAP
+  assert_eq! \-> exit_code (std::os::unix::process::ExitStatusExt::from_raw 9) \-> 137
+  _h = host ()
+  _l = layer (Arc::new $ AtomicU8::new 0)
+  _c = cargo ()
+  assert! \-> stamp () > 0
+
+test "a build runs cargo under the session's lock and copies the binary out"
+  dir = temp "build"
+  fake = "{dir}/cargo.sh"
+  (std::fs::write (&fake) "#!/bin/sh\nmkdir -p \"$CARGO_TARGET_DIR/debug\"\necho built > \"$CARGO_TARGET_DIR/debug/script\"\necho \"$@\" >&2\n").ok ()
+  broken = "{dir}/broken.sh"
+  (std::fs::write (&broken) "#!/bin/sh\necho 'script.rs:1:1: error[E0425]: nope' >&2\nexit 101\n").ok ()
+  _x = tooled (Call {
+    program = "chmod".to_string (),
+    args = ["+x".to_string (), fake.clone (), broken.clone ()].to_vec (),
+    input = None,
+    cwd = dir.clone (),
+  })
+  b = Build {
+    dir = dir.clone (),
+    generated = "fn main() {{}}".to_string (),
+    run = dir.clone (),
+    offline = true,
+  }
+  first = built_with (fake.clone ()) (b.clone ())
+  assert_eq! \-> first.clone ().map (\x -> x.ok) \-> Ok true
+  -- No target yet on the first build, so it may go online; on the second it may not.
+  assert! \-> !(first.clone ().map (\x -> x.stderr.contains "--offline")).unwrap_or (true)
+  second = built_with fake (b.clone ())
+  assert! \-> (second.map (\x -> x.stderr.contains "--offline")).unwrap_or (false)
+  assert_eq! \-> (std::fs::read_to_string ("{dir}/script.rs")).ok () \-> Some ("fn main() {{}}".to_string ())
+  failed = built_with broken (b.clone ())
+  assert_eq! \-> failed.map (\x -> x.ok) \-> Ok false
+  assert! \-> (built_with ("/no/such/cargo".to_string ()) b).is_err ()
+  m = LiveMachine
+  nodir = (m.build (Build {
+    dir = "/proc/no/such".to_string (),
+    generated = String::new (),
+    run = "/proc/no/such".to_string (),
+    offline = true,
+  })).block_on ().into_result ()
+  assert! \-> nodir.is_err ()
+  ready = (m.prepare (dir.clone ()) ([("a.txt".to_string (), "a".to_string ())].to_vec ())).block_on ().into_result ()
+  assert! \-> ready.is_ok ()
+
+test "input lines, and the end of input"
+  assert_eq! \-> line_from (std::io::Cursor::new (b"a\nb\n".to_vec ())) \-> Some ("a\n".to_string ())
+  assert_eq! \-> line_from (std::io::Cursor::new (Vec::new ())) \-> None

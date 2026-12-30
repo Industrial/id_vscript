@@ -1,0 +1,537 @@
+-- What a script calls: vctx, vrun, git and gh as functions that return plain
+-- values, JSON helpers, and `emit` for the result. Each tool call is a
+-- request over the link (`ports.vlt`); vscript runs the tool and answers. A
+-- tool that fails stops the script with one line saying why, at the script
+-- line that called it, so a script needs no error handling of its own.
+
+import std::collections::HashMap
+
+import serde_json::Value
+
+import super::live::broker
+import super::render::Render
+import super::ports::{Broker, installed}
+import super::wire::{Reply, Request}
+
+-- The link this thread's calls go over: the installed one, else stdin/stdout.
+link : Broker
+link = (installed ()).unwrap_or_else broker
+
+-- Stop the script, saying why (vscript shows it at the calling script line).
+@track_caller
+pub stop : given <S: Into<String>, T> S -> T
+stop why =
+  text : String = why.into ()
+  std::panic::panic_any text
+
+-- `stop` where nothing is returned.
+@track_caller
+pub halt : given <S: Into<String>> S -> ()
+halt why =
+  _never : () = stop why
+  ()
+
+words : &[&str] -> Vec String
+words xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
+
+-- One tool call; the reply whatever its exit code. Only a broken link stops.
+@track_caller
+pub ask : &str -> Vec String -> Reply
+ask tool args =
+  r = Request {
+    tool = tool.to_string (),
+    args,
+  }
+  got = (((link ()).inner.call r).block_on ()).into_result ()
+  | got is Ok reply  = reply
+  | got is Err cause =
+    stop "{tool}: {cause:?}"
+
+-- A tool call whose exit code must be one of `ok`; its stdout.
+@track_caller
+checked : &str -> Vec String -> &[i32] -> String
+checked tool args ok =
+  shown = args.join " "
+  r = ask tool args
+  | ok.contains (&r.code) = r.out
+  | _                     =
+    why =
+      | r.err.trim ().is_empty () = r.out.trim ().to_string ()
+      | _                         = r.err.trim ().to_string ()
+    stop "{tool} {shown}: exit {r.code}: {why}"
+
+-- vctx's answer without its first line (the header naming the file).
+body : String -> String
+body text =
+  | text.split_once '\n' is Some (_, rest) = rest.to_string ()
+  | _                                      = String::new ()
+
+-- A file's text, through the vctx policy.
+@track_caller
+pub read : given <P: AsRef<str>> P -> String
+read path = body $ checked "vctx" (words (&["read", path.as_ref ()])) (&[0])
+
+-- Lines `from`..=`to` of a file, numbered `N<TAB>text`.
+@track_caller
+pub lines : given <P: AsRef<str>> P -> usize -> usize -> String
+lines path from to = body $ checked "vctx" (words (&["read", path.as_ref (), "--lines", &"{from}-{to}"])) (&[0])
+
+-- A match of `search`.
+@derive Debug Clone PartialEq Eq
+pub data Hit
+  pub path String
+  pub line usize
+  pub text String
+
+-- One `path:line:text` line of vctx's search output; the summary is not one.
+pub hit_of : &str -> Option Hit
+hit_of row =
+  (path, rest) = (row.split_once ':')?
+  (n, text) = (rest.split_once ':')?
+  line = (n.parse () : Result usize std::num::ParseIntError).ok ()?
+  Some Hit {
+    path = path.to_string (),
+    line,
+    text = text.to_string (),
+  }
+
+pub hits_of : &str -> Vec Hit
+hits_of out = (out.lines ().filter_map hit_of).collect ()
+
+-- Every match of a regex under a path (a file or a directory). `opts` are
+-- vctx search flags, e.g. ["-i"], ["--include", "*.rs"], ["-F"].
+@track_caller
+pub search_with : given <P: AsRef<str>, Q: AsRef<str>> P -> Q -> &[&str] -> Vec Hit
+search_with pattern path opts =
+  mut args = words (&["search", pattern.as_ref (), path.as_ref (), "--max", "100000", "--no-match-ok"])
+  args.extend (words opts)
+  hits_of (&checked "vctx" args (&[0, 1]))
+
+@track_caller
+pub search : given <P: AsRef<str>, Q: AsRef<str>> P -> Q -> Vec Hit
+search pattern path = search_with pattern path (&[])
+
+-- Paths under `path` matching a glob (`*.rs`, `**/Cargo.toml`).
+@track_caller
+pub glob : given <P: AsRef<str>, Q: AsRef<str>> P -> Q -> Vec String
+glob pattern path =
+  out = checked "vctx" (words (&["glob", pattern.as_ref (), path.as_ref ()])) (&[0, 1])
+  ((out.lines ().filter (\l -> !l.is_empty () && !l.starts_with '[' && *l != "no matches")).map (\l -> l.to_string ())).collect ()
+
+@track_caller
+pub tree : given <P: AsRef<str>> P -> String
+tree path = checked "vctx" (words (&["tree", path.as_ref ()])) (&[0])
+
+-- A code-index question; a missing or stale index is built once first.
+@track_caller
+indexed : Vec String -> String
+indexed args =
+  first = ask "vctx" (args.clone ())
+  | first.code == 0                                             = first.out
+  | first.out.contains "no code index" || first.out.contains "stale" =
+    _built = checked "vctx" (words (&["index"])) (&[0])
+    checked "vctx" args (&[0, 1])
+  | first.code == 1                                             = first.out
+  | _                                                           = checked "vctx" args (&[0, 1])
+
+@track_caller
+pub symbols : given <Q: AsRef<str>> Q -> String
+symbols query = indexed $ words (&["symbols", query.as_ref ()])
+
+@track_caller
+pub uses : given <Q: AsRef<str>> Q -> String
+uses name = indexed $ words (&["uses", name.as_ref ()])
+
+@track_caller
+pub deps : given <P: AsRef<str>> P -> String
+deps path = indexed $ words (&["deps", path.as_ref ()])
+
+@track_caller
+pub impact : given <P: AsRef<str>> P -> String
+impact path = indexed $ words (&["impact", path.as_ref ()])
+
+-- A shell command's exit code and its output, filtered by vrun.
+@derive Debug Clone PartialEq Eq
+pub data Ran
+  pub code i32
+  pub out  String
+
+@track_caller
+pub run : given <C: AsRef<str>> C -> Ran
+run command =
+  r = ask "vrun" (words (&["-c", command.as_ref ()]))
+  | r.code < 0 = stop "run: {r.err.trim ()}"
+  | _          = Ran {
+    code = r.code,
+    out = "{r.out}{r.err}",
+  }
+
+-- git, read-only subcommands (status, diff, log, show, blame, ls-files, …).
+@track_caller
+pub git : &[&str] -> String
+git args = checked "git" (words args) (&[0])
+
+@track_caller
+pub git_status : String
+git_status = git (&["status", "--short", "--branch"])
+
+@track_caller
+pub git_diff : &[&str] -> String
+git_diff args =
+  mut all = ["diff"].to_vec ()
+  all.extend_from_slice args
+  git (&all)
+
+@track_caller
+pub git_log : usize -> String
+git_log n = git (&["log", "--oneline", "-n", &n.to_string ()])
+
+-- gh, read-only subcommands (issue/pr view and list, pr diff and checks, run
+-- list and view, api GET).
+@track_caller
+pub gh : &[&str] -> String
+gh args = checked "gh" (words args) (&[0])
+
+@track_caller
+pub gh_json : &[&str] -> Value
+gh_json args = json (gh args)
+
+@track_caller
+pub issue : u64 -> Value
+issue n = gh_json (&["issue", "view", &n.to_string (), "--json", "number,title,state,labels,body"])
+
+@track_caller
+pub pr : u64 -> Value
+pr n = gh_json (&["pr", "view", &n.to_string (), "--json", "number,title,state,headRefName,body"])
+
+-- Text to JSON; text that is not JSON stops the script.
+@track_caller
+pub json : given <T: AsRef<str>> T -> Value
+json text =
+  parsed = serde_json::from_str (text.as_ref ()) : Result Value serde_json::Error
+  | parsed is Ok v  = v
+  | parsed is Err e = stop "not JSON: {e}"
+
+pub to_json : &Value -> String
+to_json v = v.to_string ()
+
+-- A line of the result.
+pub emit : given <T: AsRef<str>> T -> ()
+emit text =
+  _said = ((link ()).inner.say (text.as_ref ().to_string ())).block_on ()
+  ()
+
+pub emit_json : &Value -> ()
+emit_json v = emit (v.to_string ())
+
+-- How often each item occurs, most frequent first (ties by item).
+pub tally : given <S: AsRef<str>> Vec S -> Vec (String, usize)
+tally items =
+  mut counts = HashMap::new () : HashMap String usize
+  mut it = items.iter ()
+  loop
+    Some item = it.next () else break
+    slot = counts.entry (item.as_ref ().to_string ())
+    *(slot.or_insert 0) += 1
+  mut rows = (counts.into_iter ()).collect () : Vec (String, usize)
+  rows.sort_by (\a b -> (b.1.cmp (&a.1)).then_with (\-> a.0.cmp (&b.0)))
+  rows
+
+-- The files of a search's hits, in order, with repeats.
+pub paths : &[Hit] -> Vec String
+paths hits = (hits.iter ().map (\h -> h.path.clone ())).collect ()
+
+-- Hits per file, most first.
+pub per_file : &[Hit] -> Vec (String, usize)
+per_file hits = tally (paths hits)
+
+-- The count of `key` in tallied rows; 0 when it is not there.
+pub count_of : &[(String, usize)] -> &str -> usize
+count_of rows key = ((rows.iter ().find (\r -> r.0 == key)).map (\r -> r.1)).unwrap_or 0
+
+-- A file's number of lines.
+@track_caller
+pub line_count : given <P: AsRef<str>> P -> usize
+line_count path = (read path).lines ().count ()
+
+-- The first `n` of a list.
+pub top : given <T: Clone> usize -> Vec T -> Vec T
+top n xs = (xs.into_iter ().take n).collect ()
+
+instance Render usize
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render u64
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render i64
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render i32
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render bool
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render f64
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render Value
+  render : &Self -> String
+  render it = it.to_string ()
+
+instance Render Hit
+  render : &Self -> String
+  render it = "{it.path}:{it.line}:{it.text}"
+
+instance Render Ran
+  render : &Self -> String
+  render it = "exit {it.code}\n{it.out}"
+
+instance given <T: Render> Render (Vec T)
+  render : &Self -> String
+  render it = ((it.iter ().map (\x -> x.render ())).collect () : Vec String).join "\n"
+
+instance given <T: Render> Render (Option T)
+  render : &Self -> String
+  render it =
+    | it is Some x = x.render ()
+    | _            = "none".to_string ()
+
+
+-- The script's last value, as the last of the result.
+pub finish : given <T: Render> &T -> ()
+finish value =
+  text = value.render ()
+  | !text.is_empty () = emit (&text)
+  ()
+
+-- Where a panic came from and why, on one line vscript reads off stderr.
+pub const PANIC_MARK : &str = "\x01vscript-panic "
+
+pub panic_line : &std::panic::PanicHookInfo -> String
+panic_line info =
+  at = (info.location ()).map_or ("0:0".to_string ()) (\l -> "{l.line ()}:{l.column ()}")
+  text = (info.payload ().downcast_ref () : Option (&String)).cloned ()
+  word = (info.payload ().downcast_ref () : Option (&&str)).map (\s -> s.to_string ())
+  why = (text.or word).unwrap_or ("a panic".to_string ())
+  "{PANIC_MARK}{at} {why.replace '\n' " "}"
+
+-- The first thing a script's main does: confine the process (see
+-- sandbox.vlt), and report panics on one line.
+pub begin : ()
+begin =
+  std::panic::set_hook $ Box::new (\info -> eprintln! \-> "{panic_line info}")
+  scratch = (std::env::var "VSCRIPT_SCRATCH").unwrap_or_default ()
+  | scratch.is_empty () = halt "VSCRIPT_SCRATCH is not set: scripts run under vscript"
+  | super::sandbox::confine (&scratch) is Err why = halt "the sandbox: {why}"
+  ()
+
+-- An in-memory link: canned replies by tool and first argument, and a record
+-- of every request and every line said.
+@cfg test
+import std::sync::{Arc, Mutex, PoisonError}
+
+@cfg test
+import id_effect::{Effect, Never, succeed, sync}
+
+@cfg test
+import super::ports::{Link, install}
+
+@cfg test
+data Fake
+  replies (Vec (String, Reply))
+  asked   (Arc (Mutex (Vec Request)))
+  said    (Arc (Mutex (Vec String)))
+
+@cfg test
+instance Link Fake
+  call : &Self -> Request -> Effect Reply String
+  call it r =
+    joined = r.args.join " "
+    key = "{r.tool} {joined}"
+    found = ((it.replies.iter ().find (\p -> key.starts_with (&p.0))).map (\p -> p.1.clone ())).unwrap_or (super::wire::refused ("no fake for {key}".to_string ()))
+    (it.asked.lock ().unwrap_or_else PoisonError::into_inner).push r
+    succeed found
+
+  say : &Self -> String -> Effect () Never
+  say it text =
+    kept = Arc::clone $ &it.said
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push text
+
+@cfg test
+reply : i32 -> &str -> Reply
+reply code out = Reply {
+  code,
+  out = out.to_string (),
+  err = String::new (),
+}
+
+-- What a fake records: the requests, and the lines said.
+@cfg test
+type Records = (Arc (Mutex (Vec Request)), Arc (Mutex (Vec String)))
+
+-- Installs a fake on this thread; returns what it records.
+@cfg test
+faked : Vec (&str, Reply) -> Records
+faked replies =
+  asked = Arc::new $ Mutex::new $ Vec::new ()
+  said = Arc::new $ Mutex::new $ Vec::new ()
+  fake = Fake {
+    replies = (replies.into_iter ().map (\p -> (p.0.to_string (), p.1))).collect (),
+    asked = Arc::clone $ &asked,
+    said = Arc::clone $ &said,
+  }
+  install $ Broker {
+    inner = Arc::new fake,
+  }
+  (asked, said)
+
+@cfg test
+said_of : &Arc (Mutex (Vec String)) -> Vec String
+said_of s = (s.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+
+@cfg test
+stops : given <F: FnOnce() + std::panic::UnwindSafe> F -> String
+stops f =
+  got = std::panic::catch_unwind f
+  | got is Err payload =
+    text : Option (&String) = payload.downcast_ref ()
+    text.cloned ().unwrap_or ("?".to_string ())
+  | _                  = "did not stop".to_string ()
+
+@cfg test
+import super::wire::refused
+
+test "read, lines and tree go to vctx and drop its header"
+  _r = faked ([("vctx read a.txt --lines", reply 0 "a.txt lines 1-1 of 2\n1\talpha\n"), ("vctx read a.txt", reply 0 "a.txt (2 lines)\nalpha\nbeta\n"), ("vctx tree", reply 0 "src/\n")].to_vec ())
+  assert_eq! \-> read "a.txt" \-> "alpha\nbeta\n"
+  assert_eq! \-> lines "a.txt" 1 1 \-> "1\talpha\n"
+  assert_eq! \-> tree "." \-> "src/\n"
+  assert_eq! \-> body ("one".to_string ()) \-> ""
+
+test "search parses hits and an empty search is no hits"
+  _r = faked ([("vctx search TODO src", reply 0 "src/a.rs:3:// TODO one\nsrc/b.rs:10:x // TODO: two\n[2 matches in 2 files]\n"), ("vctx search none", reply 1 "no matches\n")].to_vec ())
+  hits = search "TODO" "src"
+  assert_eq! \-> hits.len () \-> 2
+  assert_eq! \-> hits[1].path \-> "src/b.rs"
+  assert_eq! \-> hits[1].line \-> 10
+  assert_eq! \-> hits[1].text \-> "x // TODO: two"
+  assert! \-> (search_with "none" "." (&["-i"])).is_empty ()
+  assert_eq! \-> hit_of "[2 matches]" \-> None
+
+test "glob lists paths without the summary"
+  _r = faked ([("vctx glob", reply 0 "src/a.rs\nsrc/b.rs\n[2 paths]\n")].to_vec ())
+  assert_eq! \-> glob "*.rs" "src" \-> ["src/a.rs".to_string (), "src/b.rs".to_string ()].to_vec ()
+
+test "a missing code index is built once, then asked again"
+  (asked, _s) = faked ([("vctx symbols", reply 2 "refused: there is no code index of /x yet"), ("vctx index", reply 0 "indexed")].to_vec ())
+  got = stops (\-> drop (symbols "x"))
+  assert! \-> got.contains "exit 2" \-> "{got}"
+  kinds = ((asked.lock ().unwrap_or_else PoisonError::into_inner).iter ().map (\r -> r.args[0].clone ())).collect () : Vec String
+  assert_eq! \-> kinds \-> ["symbols".to_string (), "index".to_string (), "symbols".to_string ()].to_vec ()
+
+test "uses, deps and impact answer as vctx does"
+  _r = faked ([("vctx uses", reply 0 "u"), ("vctx deps", reply 1 "d"), ("vctx impact", reply 0 "i")].to_vec ())
+  assert_eq! \-> (uses "f", deps "a.rs", impact "a.rs") \-> ("u".to_string (), "d".to_string (), "i".to_string ())
+
+test "run keeps the exit code and the output; a refused run stops"
+  _r = faked ([("vrun -c false", reply 1 "out"), ("vrun -c nope", refused ("refused".to_string ()))].to_vec ())
+  r = run "false"
+  assert_eq! \-> r.code \-> 1
+  assert_eq! \-> r.render () \-> "exit 1\nout"
+  assert! \-> (stops (\-> drop (run "nope"))).contains "run: refused"
+
+test "git and gh, and their JSON"
+  _r = faked ([("git status", reply 0 "## main"), ("git diff --stat", reply 0 "1 file"), ("git log", reply 0 "abc x"), ("gh issue view 7", reply 0 "{{\"number\":7}}"), ("gh pr view 8", reply 0 "{{\"number\":8}}")].to_vec ())
+  assert_eq! \-> git_status () \-> "## main"
+  assert_eq! \-> git_diff (&["--stat"]) \-> "1 file"
+  assert_eq! \-> git_log 1 \-> "abc x"
+  assert_eq! \-> (issue 7)["number"] \-> 7
+  assert_eq! \-> (pr 8)["number"] \-> 8
+
+test "a failing tool stops the script with its error"
+  _r = faked ([("git show", Reply {
+    code = 128,
+    out = String::new (),
+    err = "fatal: bad object\n".to_string (),
+  })].to_vec ())
+  got = stops (\-> drop (git (&["show", "nope"])))
+  assert_eq! \-> got \-> "git show nope: exit 128: fatal: bad object"
+  missing = stops (\-> drop (gh (&["run", "list"])))
+  assert! \-> missing.contains "no fake for gh run list" \-> "{missing}"
+
+test "json in and out; text that is not JSON stops"
+  want = "{{\"a\":[1,2]}}"
+  v = json (&want)
+  assert_eq! \-> to_json (&v) \-> want
+  assert_eq! \-> stops (\-> drop (json "nope")) \-> "not JSON: expected ident at line 1 column 2"
+
+test "emit, emit_json and finish say lines; unit says nothing"
+  (_a, said) = faked (Vec::new ())
+  emit "one"
+  emit_json (&json "[1]")
+  finish (&())
+  finish (&"two")
+  finish (&tally (["b", "a", "b"].to_vec ()))
+  finish (&Some 3usize)
+  finish (&(None : Option i64))
+  finish (&[true].to_vec ())
+  finish (&(2u64, 1.5f64))
+  finish (&-4i32)
+  finish (&(top 1 ([hit_of "a:1:x"].to_vec ())))
+  expected = ["one", "[1]", "two", "b 2\na 1", "3", "none", "true", "2 1.5", "-4", "a:1:x"].to_vec ()
+  assert_eq! \-> said_of (&said) \-> ((expected.iter ().map (\s -> s.to_string ())).collect () : Vec String)
+
+test "a panic is one marked line with its place"
+  got = std::panic::catch_unwind (\->
+    std::panic::set_hook $ Box::new (\info -> stop_line (panic_line info))
+    halt "why\nnot"
+  )
+  _restored = std::panic::take_hook ()
+  assert! \-> got.is_err ()
+  line = last_line ()
+  assert! \-> line.starts_with PANIC_MARK \-> "{line}"
+  assert! \-> line.ends_with " why not" \-> "{line}"
+  -- In the same test: the panic hook is the process's, and begin sets it.
+  refused = stops (\-> begin ())
+  _again = std::panic::take_hook ()
+  assert! \-> refused.contains "VSCRIPT_SCRATCH" || refused.contains "the sandbox" \-> "{refused}"
+
+rust
+  #[cfg(test)]
+  thread_local! {
+    static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+  }
+  #[cfg(test)]
+  fn stop_line(line: String) {
+    LAST.with(|l| *l.borrow_mut() = line);
+  }
+  #[cfg(test)]
+  fn last_line() -> String {
+    LAST.with(|l| l.borrow().clone())
+  }
+
+test "hits per file, a count by key, and a file's lines"
+  _r = faked ([("vctx read", reply 0 "a.txt (2 lines)\nx\ny\n")].to_vec ())
+  hits = hits_of "a:1:x\nb:2:y\na:3:z"
+  assert_eq! \-> paths (&hits) \-> ["a".to_string (), "b".to_string (), "a".to_string ()].to_vec ()
+  rows = per_file (&hits)
+  assert_eq! \-> count_of (&rows) "a" \-> 2
+  assert_eq! \-> count_of (&rows) "c" \-> 0
+  assert_eq! \-> line_count "a.txt" \-> 2
+
+test "an index question that fails otherwise stops with vctx's words"
+  _r = faked ([("vctx deps", reply 2 "refused: outside the roots")].to_vec ())
+  got = stops (\-> drop (deps "/x"))
+  assert! \-> got.contains "refused: outside the roots" \-> "{got}"
+  (_a, said) = faked (Vec::new ())
+  finish (&5i64)
+  finish (&6u64)
+  assert_eq! \-> said_of (&said) \-> ["5".to_string (), "6".to_string ()].to_vec ()

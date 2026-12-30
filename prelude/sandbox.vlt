@@ -1,0 +1,263 @@
+-- The sandbox a compiled script runs in, put on by the script itself as the
+-- first thing its `main` does, before any line of the script runs:
+--
+-- - Landlock: the file system is read-only and only under the system roots
+--   (the Nix store, /usr, /lib, /lib64, /bin), with no home, no /proc and no
+--   /etc; the scratch directory is the one place it may write. TCP bind and
+--   connect are refused (ABI 4), and so are abstract unix sockets and signals
+--   to processes outside the sandbox (ABI 6).
+-- - seccomp: `socket` fails with EACCES, so no UDP, raw or unix socket either.
+-- - no_new_privs, which both of them need.
+--
+-- The script reads files and runs tools only by asking vscript over its
+-- stdin and stdout, which were open before the sandbox and stay open.
+-- Landlock confines the calling thread and every thread and process it starts
+-- later; at the top of `main` that is the whole script.
+
+-- The roots a script may read (and map executables from), where they exist.
+pub const SYSTEM_ROOTS : [&str; 5] = ["/nix/store", "/usr", "/lib", "/lib64", "/bin"]
+
+-- What was put on: the Landlock ABI in force (1 or more).
+@derive Debug Clone PartialEq Eq
+pub data Confined
+  pub abi u32
+
+-- The roots that exist on this machine.
+pub present_roots : Vec String
+present_roots = ((SYSTEM_ROOTS.iter ().filter (\r -> (std::path::Path::new (*r)).exists ())).map (\r -> r.to_string ())).collect ()
+
+-- Confine the calling thread (and what it starts): read under the system
+-- roots, write under `scratch`. A machine without Landlock is refused, not
+-- run open.
+pub confine : &str -> Result Confined String
+confine scratch =
+  abi = (landlock_abi ())?
+  (no_new_privs ())?
+  (landlock abi (&present_roots ()) scratch)?
+  (deny_sockets ())?
+  Ok Confined {
+    abi,
+  }
+
+rust
+  const CREATE_RULESET_VERSION: u32 = 1;
+  const RULE_PATH_BENEATH: u32 = 1;
+  const FS_EXECUTE: u64 = 1;
+  const FS_READ_FILE: u64 = 1 << 2;
+  const FS_READ_DIR: u64 = 1 << 3;
+  const FS_ABI1: u64 = (1 << 13) - 1;
+  const FS_REFER: u64 = 1 << 13;
+  const FS_TRUNCATE: u64 = 1 << 14;
+  const FS_IOCTL_DEV: u64 = 1 << 15;
+  const NET_BIND_TCP: u64 = 1;
+  const NET_CONNECT_TCP: u64 = 2;
+  const SCOPE_ABSTRACT_UNIX: u64 = 1;
+  const SCOPE_SIGNAL: u64 = 2;
+
+  #[repr(C)]
+  struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+  }
+
+  #[repr(C, packed)]
+  struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: i32,
+  }
+
+  fn os_error(what: &str) -> String {
+    format!("{what}: {}", std::io::Error::last_os_error())
+  }
+
+  /// The Landlock ABI this kernel offers; none is an error.
+  pub fn landlock_abi() -> Result<u32, String> {
+    // SAFETY: the version query takes no attribute and no ruleset.
+    let v = unsafe {
+      libc::syscall(
+        libc::SYS_landlock_create_ruleset,
+        std::ptr::null::<RulesetAttr>(),
+        0usize,
+        CREATE_RULESET_VERSION,
+      )
+    };
+    if v < 1 {
+      return Err(os_error("Landlock is not available, so a script cannot be confined"));
+    }
+    Ok(u32::try_from(v).unwrap_or(1))
+  }
+
+  pub fn no_new_privs() -> Result<(), String> {
+    // SAFETY: prctl with integer arguments only.
+    let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if r != 0 {
+      return Err(os_error("no_new_privs"));
+    }
+    Ok(())
+  }
+
+  fn fs_rights(abi: u32) -> u64 {
+    let mut all = FS_ABI1;
+    if abi >= 2 {
+      all |= FS_REFER;
+    }
+    if abi >= 3 {
+      all |= FS_TRUNCATE;
+    }
+    if abi >= 5 {
+      all |= FS_IOCTL_DEV;
+    }
+    all
+  }
+
+  fn add_rule(ruleset: i32, path: &str, access: u64) -> Result<(), String> {
+    let c = std::ffi::CString::new(path).map_err(|_| format!("a NUL in {path}"))?;
+    // SAFETY: a C string that outlives the call; O_PATH opens nothing for reading.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+      return Err(os_error(&format!("open {path}")));
+    }
+    let rule = PathBeneath { allowed_access: access, parent_fd: fd };
+    // SAFETY: the rule is a live, correctly laid-out struct for the call.
+    let r = unsafe {
+      libc::syscall(
+        libc::SYS_landlock_add_rule,
+        ruleset,
+        RULE_PATH_BENEATH,
+        &rule as *const PathBeneath,
+        0u32,
+      )
+    };
+    // SAFETY: fd is ours.
+    unsafe { libc::close(fd) };
+    if r != 0 {
+      return Err(os_error(&format!("landlock rule for {path}")));
+    }
+    Ok(())
+  }
+
+  pub fn landlock(abi: u32, roots: &[String], scratch: &str) -> Result<(), String> {
+    let all = fs_rights(abi);
+    let attr = RulesetAttr {
+      handled_access_fs: all,
+      handled_access_net: if abi >= 4 { NET_BIND_TCP | NET_CONNECT_TCP } else { 0 },
+      scoped: if abi >= 6 { SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL } else { 0 },
+    };
+    let size: usize = if abi >= 6 { 24 } else if abi >= 4 { 16 } else { 8 };
+    // SAFETY: `attr` is valid for `size` bytes, which the ABI reads.
+    let ruleset = unsafe {
+      libc::syscall(libc::SYS_landlock_create_ruleset, &attr as *const RulesetAttr, size, 0u32)
+    };
+    if ruleset < 0 {
+      return Err(os_error("landlock ruleset"));
+    }
+    let ruleset = i32::try_from(ruleset).map_err(|_| "a ruleset fd out of range".to_string())?;
+    let read = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
+    let mut done = Ok(());
+    for root in roots {
+      if done.is_ok() {
+        done = add_rule(ruleset, root, read);
+      }
+    }
+    if done.is_ok() {
+      done = add_rule(ruleset, scratch, all);
+    }
+    if done.is_ok() {
+      // SAFETY: a ruleset fd we created; no flags.
+      let r = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) };
+      if r != 0 {
+        done = Err(os_error("landlock restrict"));
+      }
+    }
+    // SAFETY: fd is ours.
+    unsafe { libc::close(ruleset) };
+    done
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  const AUDIT_ARCH: u32 = 0xC000_003E;
+  #[cfg(target_arch = "aarch64")]
+  const AUDIT_ARCH: u32 = 0xC000_00B7;
+
+  const BPF_LD_W_ABS: u16 = 0x20;
+  const BPF_JMP_JEQ_K: u16 = 0x15;
+  const BPF_JMP_JGE_K: u16 = 0x35;
+  const BPF_RET_K: u16 = 0x06;
+  const RET_KILL_PROCESS: u32 = 0x8000_0000;
+  const RET_ERRNO: u32 = 0x0005_0000;
+  const RET_ALLOW: u32 = 0x7fff_0000;
+  const X32_BIT: u32 = 0x4000_0000;
+
+  fn op(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+  }
+
+  /// seccomp: `socket` (and every x32 call) fails with EACCES; a foreign
+  /// architecture is killed.
+  pub fn deny_sockets() -> Result<(), String> {
+    let socket = u32::try_from(libc::SYS_socket).unwrap_or(u32::MAX);
+    let eacces = u32::try_from(libc::EACCES).unwrap_or(13);
+    let mut filter = [
+      op(BPF_LD_W_ABS, 0, 0, 4),
+      op(BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH),
+      op(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+      op(BPF_LD_W_ABS, 0, 0, 0),
+      op(BPF_JMP_JGE_K, 1, 0, X32_BIT),
+      op(BPF_JMP_JEQ_K, 0, 1, socket),
+      op(BPF_RET_K, 0, 0, RET_ERRNO | eacces),
+      op(BPF_RET_K, 0, 0, RET_ALLOW),
+    ];
+    let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    // SAFETY: `prog` points at `filter`, alive for the call; the kernel copies it.
+    let r = unsafe {
+      libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog)
+    };
+    if r != 0 {
+      return Err(os_error("seccomp"));
+    }
+    Ok(())
+  }
+
+@cfg test
+scratch_of : &str -> std::path::PathBuf
+scratch_of tag =
+  dir = (std::env::temp_dir ()).join "vscript-sandbox-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (dir.join "scratch")).ok ()
+  (std::fs::write (dir.join "secret.txt") "s3cret").ok ()
+  dir
+
+-- What a confined thread could do, as (confined, secret read, home read,
+-- scratch write, tcp, udp).
+@cfg test
+probe : std::path::PathBuf -> (bool, bool, bool, bool, bool, bool)
+probe dir =
+  home = (std::env::var "HOME").unwrap_or ("/root".to_string ())
+  keys = "{home}/.ssh/id_ed25519"
+  secret = dir.join "secret.txt"
+  scratch = (dir.join "scratch").to_string_lossy ().into_owned ()
+  done = std::thread::spawn $ move \->
+    c = (confine (&scratch)).is_ok ()
+    s = (std::fs::read (&secret)).is_ok ()
+    h = (std::fs::read (&keys)).is_ok ()
+    w = (std::fs::write ("{scratch}/out.txt") "x").is_ok ()
+    t = (std::net::TcpListener::bind "127.0.0.1:0").is_ok ()
+    u = (std::net::UdpSocket::bind "127.0.0.1:0").is_ok ()
+    (c, s, h, w, t, u)
+  done.join ().unwrap_or ((false, true, true, false, true, true))
+
+test "a confined thread reads no secret and no key, writes only to scratch, opens no socket"
+  dir = scratch_of "probe"
+  outside = (std::fs::read (dir.join "secret.txt")).is_ok ()
+  got = probe dir
+  assert_eq! \-> got \-> (true, false, false, true, false, false)
+  -- Unconfined, the same file reads: the sandbox did it.
+  assert! \-> outside
+
+test "the roots are the system ones that exist"
+  roots = present_roots ()
+  assert! \-> roots.iter ().all (\r -> SYSTEM_ROOTS.contains (&r.as_str ()))
+  assert! \-> (landlock_abi ()).is_ok ()
+  assert! \-> (landlock 1 (&["/no/such/root".to_string ()]) "/tmp").is_err ()
+  assert! \-> (confine "/no/such/scratch").is_err ()
