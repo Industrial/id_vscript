@@ -1,18 +1,23 @@
-Run a Voltaic script; only what it emits, plus its last line's value, comes back. Use it to fold many reads, searches and commands into one answer. The script is the body of main, tools run in the session's directory, and the script itself cannot open files or sockets.
-Functions (paths and patterns take &str or String):
+Run a Voltaic script; only what it emits, then its last line's value, comes back. Fold many reads, searches and commands into one call. The script is the body of main, runs in the session's directory, and reaches files and commands only through these functions.
+Functions (text arguments: &str or String):
   read p -> String; lines p from to -> String (numbered); line_count p -> usize
-  search pat path -> Vec Hit (regex; Hit {path, line, text}); search_with pat path (&["-i"]) (also "-F", "--include", "*.rs")
-  glob pat path -> Vec String (glob "**/Cargo.toml" ".")
-  tree p, symbols q, uses name, deps p, impact p -> String (vctx code index)
-  paths (&hits) -> Vec String; per_file (&hits) -> Vec (String, usize) most first; count_of (&rows) key -> usize
-  tally vec -> Vec (String, usize); top n vec
-  run cmd -> Ran {code, out} (shell via vrun; credential guard applies)
-  git (&["log", "-5"]) read-only; git_status (); git_diff (&[..]); git_log n
-  gh (&[..]); gh_json (&[..]) -> Value; issue n; pr n
-  json text -> Value (v["k"][0]); to_json (&v); emit text; emit_json (&v)
-A failing tool stops the script: "stopped at line N: why". Errors come back at script lines.
-Voltaic: indented blocks; `x = e` binds, `mut x = e` then `x := e`; call `f a b`, never f(a, b); method `v.len ()`; closure `\h -> h.path.clone ()` (no parameter types); `"n={n}"` interpolates, `{{` is a brace; type ascription `e : Vec String`; a call with arguments ends a chain, so bracket it: `(v.iter ().map f).collect ()`; no `for`: `mut it = v.iter ()`, then `loop` whose first line is `Some x = it.next () else break`; if/else as rows `| cond = a` and `| _ = b`.
+  search pat path -> Vec Hit {path, line, text} (regex); search_with pat path (&["-i"]) (or "-F", "--include", "*.rs")
+  glob pat path -> Vec String: glob "**/*.rs" "src"
+  tree p, symbols q, uses name, deps p, impact p -> String (code index)
+  paths (&hits); per_file (&hits) -> Vec (String, usize) most first; tally vec; top n vec; count_of (&rows) key
+  run cmd -> Ran {code, out} (shell)
+  git (&["log", "-5"]), gh (&["pr", "list"]) -> String (read-only); gh_json (&[..]) -> Value; git_log n; git_status (); issue n; pr n
+  json text -> Value (v["k"][0].as_str ()); emit x: any value as lines (text, number, list, map, JSON)
+A failing tool stops the script: "stopped at line N: why".
+Voltaic: indented blocks; `x = e` binds, `mut x = e` then `x := e`; call `f a b`; method `v.len ()`; a method call with arguments ends a chain, so bracket it: `(v.iter ().map (\h -> h.line)).collect ()`; closure `\a b -> e`, no parameter types; no `for`, `return`, `as` or `if`: loop as below, and if/else is rows `| cond = a` then `| _ = b`; `"{x}"` interpolates; type ascription `e : Vec String`.
 Example:
-  files = per_file (&search "TODO" "src")
-  emit "{files.len ()} files"
-  top 3 files
+  files = glob "**/*.vlt" "src"
+  mut rows = Vec::new ()
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    n = line_count f
+    | n > 100 = rows.push ((f.clone (), n))
+  rows.sort_by (\a b -> b.1.cmp (&a.1))
+  emit "{rows.len ()} files over 100 lines"
+  top 5 rows
