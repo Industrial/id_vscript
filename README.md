@@ -38,7 +38,7 @@ vscript reference                  # what the run tool's description tells the a
 | | |
 |---|---|
 | Cold first run (fresh cache, deps from the local registry) | 7.5 s |
-| Warm run, 3 prelude calls, new script each run, 20 runs | p50 0.54 s, p90 0.64 s |
+| Warm run, 3 prelude calls, new script each run, 20 runs | p50 0.53 s, p90 0.54 s |
 | id_vctx: per-file lines, tests and pub definitions, top 3 (glob + 2 searches + 18 reads) | 0.79 s, one call |
 
 ## Development
