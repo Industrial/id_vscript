@@ -1,0 +1,18 @@
+Run a Voltaic script; only what it emits, plus its last line's value, comes back. Use it to fold many reads, searches and commands into one answer. The script is the body of main, tools run in the session's directory, and the script itself cannot open files or sockets.
+Functions (paths and patterns take &str or String):
+  read p -> String; lines p from to -> String (numbered); line_count p -> usize
+  search pat path -> Vec Hit (regex; Hit {path, line, text}); search_with pat path (&["-i"]) (also "-F", "--include", "*.rs")
+  glob pat path -> Vec String (glob "**/Cargo.toml" ".")
+  tree p, symbols q, uses name, deps p, impact p -> String (vctx code index)
+  paths (&hits) -> Vec String; per_file (&hits) -> Vec (String, usize) most first; count_of (&rows) key -> usize
+  tally vec -> Vec (String, usize); top n vec
+  run cmd -> Ran {code, out} (shell via vrun; credential guard applies)
+  git (&["log", "-5"]) read-only; git_status (); git_diff (&[..]); git_log n
+  gh (&[..]); gh_json (&[..]) -> Value; issue n; pr n
+  json text -> Value (v["k"][0]); to_json (&v); emit text; emit_json (&v)
+A failing tool stops the script: "stopped at line N: why". Errors come back at script lines.
+Voltaic: indented blocks; `x = e` binds, `mut x = e` then `x := e`; call `f a b`, never f(a, b); method `v.len ()`; closure `\h -> h.path.clone ()` (no parameter types); `"n={n}"` interpolates, `{{` is a brace; type ascription `e : Vec String`; a call with arguments ends a chain, so bracket it: `(v.iter ().map f).collect ()`; no `for`: `mut it = v.iter ()`, then `loop` whose first line is `Some x = it.next () else break`; if/else as rows `| cond = a` and `| _ = b`.
+Example:
+  files = per_file (&search "TODO" "src")
+  emit "{files.len ()} files"
+  top 3 files

@@ -1,0 +1,103 @@
+-- The line protocol between a compiled script and the vscript that runs it
+-- (pure). The script writes a request as one marked line on its stdout and
+-- reads the reply as one line on its stdin; every other line it writes is
+-- output. The script itself can open nothing: the tools run in vscript.
+
+import serde_json::{Map, Value}
+
+-- A line that starts with this is a request, not output.
+pub const MARK : &str = "\x01vscript "
+
+@derive Debug Clone PartialEq Eq
+pub data Request
+  pub tool String
+  pub args (Vec String)
+
+@derive Debug Clone PartialEq Eq
+pub data Reply
+  pub code i32
+  pub out  String
+  pub err  String
+
+pub request : &str -> &[&str] -> Request
+request tool args = Request {
+  tool = tool.to_string (),
+  args = (args.iter ().map (\a -> a.to_string ())).collect (),
+}
+
+strings : &[String] -> Value
+strings xs = Value::Array $ (xs.iter ().map (\x -> Value::from (x.as_str ()))).collect ()
+
+-- The request as the marked line the script writes (no newline).
+pub request_line : &Request -> String
+request_line r =
+  mut m = Map::new ()
+  m.insert ("tool".to_string ()) (Value::from (r.tool.as_str ()))
+  m.insert ("args".to_string ()) (strings (&r.args))
+  "{MARK}{Value::Object m}"
+
+-- A line from the script: the request it carries, or None for output.
+pub parse_request : &str -> Option Request
+parse_request line =
+  body = (line.strip_prefix MARK)?
+  v = (serde_json::from_str body : Result Value serde_json::Error).ok ()?
+  tool = ((v.get "tool").and_then (\t -> t.as_str ()))?
+  list = ((v.get "args").and_then (\a -> a.as_array ()))?
+  args = (list.iter ().map (\a -> (a.as_str ()).map (\s -> s.to_string ()))).collect () : Option (Vec String)
+  Some Request {
+    tool = tool.to_string (),
+    args = args?,
+  }
+
+pub reply_line : &Reply -> String
+reply_line r =
+  mut m = Map::new ()
+  m.insert ("code".to_string ()) (Value::from r.code)
+  m.insert ("out".to_string ()) (Value::from (r.out.as_str ()))
+  m.insert ("err".to_string ()) (Value::from (r.err.as_str ()))
+  (Value::Object m).to_string ()
+
+pub parse_reply : &str -> Option Reply
+parse_reply line =
+  v = (serde_json::from_str (line.trim ()) : Result Value serde_json::Error).ok ()?
+  code = ((v.get "code").and_then (\c -> c.as_i64 ()))?
+  out = ((v.get "out").and_then (\o -> o.as_str ()))?
+  err = ((v.get "err").and_then (\e -> e.as_str ()))?
+  Some Reply {
+    code = (i32::try_from code).unwrap_or (-1),
+    out = out.to_string (),
+    err = err.to_string (),
+  }
+
+-- A reply that says the request failed before anything ran.
+pub refused : String -> Reply
+refused why = Reply {
+  code = -1,
+  out = String::new (),
+  err = why,
+}
+
+test "a request survives its line"
+  r = request "vctx" (&["search", "TODO", "."])
+  line = request_line (&r)
+  assert! \-> line.starts_with MARK
+  assert_eq! \-> parse_request (&line) \-> Some r
+
+test "output is not a request"
+  assert_eq! \-> parse_request "hello" \-> None
+  bad = "{MARK}not json"
+  assert_eq! \-> parse_request (&bad) \-> None
+  noargs = "{MARK}{{\"tool\":\"git\"}}"
+  assert_eq! \-> parse_request (&noargs) \-> None
+  numbers = "{MARK}{{\"tool\":\"git\",\"args\":[1]}}"
+  assert_eq! \-> parse_request (&numbers) \-> None
+
+test "a reply survives its line, and a broken one is None"
+  r = Reply {
+    code = 3,
+    out = "a\nb".to_string (),
+    err = "e".to_string (),
+  }
+  assert_eq! \-> parse_reply (&reply_line (&r)) \-> Some r
+  assert_eq! \-> parse_reply "{{}}" \-> None
+  assert_eq! \-> (refused ("no".to_string ())).code \-> -1

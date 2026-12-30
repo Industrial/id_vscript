@@ -1,0 +1,39 @@
+-- How a script's last value is shown: text as it is, numbers and JSON in
+-- their usual form, a list one item per line, a pair as `a b`, unit as nothing.
+-- The class is here and its instances in api.vlt, beside the types.
+
+pub class Render
+  render : &Self -> String
+
+-- A borrowed value renders as the value (Voltaic has no instance head for `&T`).
+rust
+  impl Render for String {
+    fn render(&self) -> String {
+      self.clone()
+    }
+  }
+
+  impl Render for str {
+    fn render(&self) -> String {
+      self.to_string()
+    }
+  }
+
+  impl<T: Render + ?Sized> Render for &T {
+    fn render(&self) -> String {
+      (**self).render()
+    }
+  }
+
+  impl Render for () {
+    fn render(&self) -> String {
+      String::new()
+    }
+  }
+
+  impl<A: Render, B: Render> Render for (A, B) {
+    fn render(&self) -> String {
+      format!("{} {}", self.0.render(), self.1.render())
+    }
+  }
+
