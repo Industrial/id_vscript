@@ -29,10 +29,10 @@ build = "build.rs"
 
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
-id_effect = { version = "=0.13.0", default-features = false }
+id_effect = { version = "=0.14.0", default-features = false }
 # Claude Code's Bash permission rules as `vrun mcp` reads and matches them
 # (its src/perms.vlt): every command a script launches is judged by them.
-id_vrun = "=0.4.0"
+id_vrun = "=0.4.2"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 # At run time too: a script is transpiled in-process, as voltaic-cli's eval does.
