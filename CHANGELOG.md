@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 - 2026-12-31
+
+### Fixes and other changes
+
+- fix(deps): back to id_effect 0.13.0 (#15) (6b328fc)
+
 ## 0.1.4 - 2026-12-31
 
 ### Fixes and other changes
