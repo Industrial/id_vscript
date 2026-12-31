@@ -32,7 +32,7 @@ build = "build.rs"
 id_effect = { version = "=0.13.0", default-features = false }
 # Claude Code's Bash permission rules as `vrun mcp` reads and matches them
 # (its src/perms.vlt): every command a script launches is judged by them.
-id_vrun = "=0.4.3"
+id_vrun = "=0.4.4"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 # At run time too: a script is transpiled in-process, as voltaic-cli's eval does.
